@@ -168,6 +168,10 @@ impl EventSink for HostSink {
 pub struct StationPlugHost {
     inner: Mutex<HostInner>,
     sink: Arc<HostSink>,
+    /// Python workers started for the next run (see
+    /// [`crate::worker::standby`]). Station-scoped like the plugs, and
+    /// cleared with them on a deployment swap.
+    worker_standby: Arc<crate::worker::standby::WorkerStandby>,
 }
 
 impl Default for StationPlugHost {
@@ -175,6 +179,7 @@ impl Default for StationPlugHost {
         Self {
             inner: Mutex::default(),
             sink: Arc::new(HostSink::new()),
+            worker_standby: Arc::default(),
         }
     }
 }
@@ -188,6 +193,11 @@ impl std::fmt::Debug for StationPlugHost {
 impl StationPlugHost {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The interpreters waiting for this station's next run.
+    pub fn worker_standby(&self) -> Arc<crate::worker::standby::WorkerStandby> {
+        Arc::clone(&self.worker_standby)
     }
 
     /// Borrow a live instance for `plug_key`, spawning or respawning as
@@ -494,6 +504,10 @@ impl StationPlugHost {
     /// Gracefully release every held plug. Call at station shutdown; the
     /// `Drop` chain covers abnormal exits.
     pub async fn shutdown(&self, event_sink: Option<&Arc<dyn EventSink>>) {
+        // A swapped bundle may bring a new venv: the waiting interpreters
+        // were started from the old one. Awaited, so none is still
+        // running from the directory a swap renames or across a re-exec.
+        self.worker_standby.shutdown().await;
         let mut inner = self.inner.lock().await;
         if let Some(manager) = &inner.manager {
             if let Some(sink) = event_sink {

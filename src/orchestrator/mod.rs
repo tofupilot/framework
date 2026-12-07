@@ -279,6 +279,15 @@ impl Orchestrator {
         mut self,
         host: Option<Arc<crate::plugs::station_host::StationPlugHost>>,
     ) -> Self {
+        // The pool adopts the interpreters the previous run left
+        // waiting, and leaves its own for the next one. Replacement
+        // and teardown workers spawn as before: they are rare.
+        let standby = host.as_ref().map(|h| h.worker_standby());
+        if let Ok(mut workers) = self.workers.try_write() {
+            for worker in workers.iter_mut() {
+                worker.set_standby(standby.clone());
+            }
+        }
         self.station_plug_host = host;
         self
     }

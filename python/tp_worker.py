@@ -29,6 +29,11 @@ from typing import Dict, Any, Optional, List, Union, Literal
 # Save original stderr before any redirection
 _original_stderr = sys.__stderr__
 
+# When this interpreter started. A station starts the next run's workers
+# ahead (see `standby.rs`): how old the worker is tells an adopted one
+# from a fresh spawn, in tests and when diagnosing a slow start.
+_STARTED_AT = time.time()
+
 
 # ============================================================================
 # Failure context, `tofupilot run --locals`: the variables of the phase's
@@ -2978,6 +2983,19 @@ class Plug:
 # Main worker functions
 # ============================================================================
 
+_RESOLVED_ROOTS: Dict[str, Path] = {}
+
+
+def _resolved_root(procedure_dir) -> Path:
+    """`Path(procedure_dir).resolve()`, once per interpreter: asked on
+    every job, and a worker serves a single run of a single procedure."""
+    key = str(procedure_dir)
+    root = _RESOLVED_ROOTS.get(key)
+    if root is None:
+        root = _RESOLVED_ROOTS[key] = Path(procedure_dir).resolve()
+    return root
+
+
 def _dotted_name(module_path: str, procedure_dir: Optional[Path]):
     """`steps.impl` for `<procedure>/steps/impl.py`, `steps` for
     `<procedure>/steps/__init__.py`: the name a file of the procedure tree
@@ -2986,7 +3004,7 @@ def _dotted_name(module_path: str, procedure_dir: Optional[Path]):
     if procedure_dir is None:
         return None
     try:
-        rel = Path(module_path).resolve().relative_to(Path(procedure_dir).resolve())
+        rel = Path(module_path).resolve().relative_to(_resolved_root(procedure_dir))
     except ValueError:
         return None
     parts = list(rel.with_suffix("").parts)
@@ -3009,7 +3027,7 @@ def _in_regular_package(module_path: str, procedure_dir: Path) -> bool:
     `__init__.py`: a package the author wrote as one. Only there is a
     module imported once and kept (one copy per class); a folder of phase
     files (`phases/`) stays run fresh on every job."""
-    root = Path(procedure_dir).resolve()
+    root = _resolved_root(procedure_dir)
     folder = Path(module_path).resolve().parent
     while folder != root:
         if not (folder / "__init__.py").is_file() or folder == folder.parent:

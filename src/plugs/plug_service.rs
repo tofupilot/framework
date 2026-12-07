@@ -354,7 +354,7 @@ impl PlugServiceManager {
         let slot_id_clone = slot_id.clone();
         let event_sink_clone = Arc::clone(event_sink);
 
-        let mut service = ChildProcess::spawn(
+        let mut service = ChildProcess::spawn_cached(
             &python_path,
             python_script,
             vec![

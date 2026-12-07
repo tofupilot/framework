@@ -245,6 +245,33 @@ pub struct ChildProcess {
     group_id: Option<u32>,
 }
 
+/// Runs a script as `__main__` through importlib instead of `python
+/// script.py`. Python never caches the bytecode of the file it runs
+/// directly, so `tp_worker.py` was compiled from source on every worker
+/// start (~25 ms); loaded through its file loader, it is compiled once and
+/// read from `__pycache__` after that. Everything else is what running
+/// the script gives: it is `__main__` (phases reach the worker's
+/// functions through `import __main__`), its `if __name__ == "__main__"`
+/// block runs, and `sys.argv` and `sys.path[0]` are the same.
+///
+/// `__spec__` is set back to `None`, as for a script run directly:
+/// `multiprocessing` (spawn, forkserver) re-runs a `__main__` without a
+/// spec in its children, and skips one whose spec is named `__main__`,
+/// which left those children without the worker's functions. The script's
+/// directory replaces only the `''` that `-c` puts first: with
+/// `-P`/`PYTHONSAFEPATH` or a `._pth` file there is none, and the first
+/// entry is then the standard library's zip, which must stay.
+const CACHED_LAUNCHER: &str = "import sys, os, importlib.util\n\
+p = sys.argv.pop(1)\n\
+sys.argv[0] = p\n\
+if sys.path and sys.path[0] == '':\n\
+\x20   sys.path[0] = os.path.dirname(os.path.abspath(p))\n\
+spec = importlib.util.spec_from_file_location('__main__', p)\n\
+module = importlib.util.module_from_spec(spec)\n\
+module.__spec__ = None\n\
+sys.modules['__main__'] = module\n\
+spec.loader.exec_module(module)\n";
+
 impl ChildProcess {
     pub async fn spawn(
         python_path: &str,
@@ -254,10 +281,55 @@ impl ChildProcess {
         env_vars: Vec<(String, String)>,
         stderr_handler: Option<Box<dyn FnOnce(ChildStderr) + Send>>,
     ) -> Result<Self, String> {
+        Self::spawn_inner(
+            python_path,
+            vec![script_path.into_os_string()],
+            args,
+            working_dir,
+            env_vars,
+            stderr_handler,
+        )
+        .await
+    }
+
+    /// `spawn`, through `CACHED_LAUNCHER` (`tp_worker.py`, `tp_plug.py`).
+    pub async fn spawn_cached(
+        python_path: &str,
+        script_path: PathBuf,
+        args: Vec<String>,
+        working_dir: Option<&PathBuf>,
+        env_vars: Vec<(String, String)>,
+        stderr_handler: Option<Box<dyn FnOnce(ChildStderr) + Send>>,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(
+            python_path,
+            vec![
+                "-c".into(),
+                CACHED_LAUNCHER.into(),
+                script_path.into_os_string(),
+            ],
+            args,
+            working_dir,
+            env_vars,
+            stderr_handler,
+        )
+        .await
+    }
+
+    async fn spawn_inner(
+        python_path: &str,
+        leading: Vec<std::ffi::OsString>,
+        args: Vec<String>,
+        working_dir: Option<&PathBuf>,
+        env_vars: Vec<(String, String)>,
+        stderr_handler: Option<Box<dyn FnOnce(ChildStderr) + Send>>,
+    ) -> Result<Self, String> {
         let mut cmd = crate::worker::runtime::python::PythonCommandBuilder::new(python_path)
             .unbuffered()
-            .with_stdio(Stdio::null(), Stdio::piped(), Stdio::piped())
-            .arg(&script_path);
+            .with_stdio(Stdio::null(), Stdio::piped(), Stdio::piped());
+        for arg in leading {
+            cmd = cmd.arg(arg);
+        }
 
         for arg in args {
             cmd = cmd.arg(&arg);
@@ -527,6 +599,122 @@ mod tests {
         )
         .await
         .expect("sleeper starts")
+    }
+
+    /// `spawn_cached` runs the script as running it directly would: as
+    /// `__main__`, with the same `sys.argv` and `sys.path[0]`. And it
+    /// leaves its bytecode in `__pycache__`, which is the point of it.
+    #[tokio::test]
+    async fn spawn_cached_runs_the_script_as_main_and_caches_its_bytecode() {
+        let Some(python) = python() else {
+            eprintln!("skipping: no python");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("svc.1234abcd.py");
+        let report = dir.path().join("report.json");
+        std::fs::write(
+            &script,
+            format!(
+                "import json, sys, time, multiprocessing\n\
+                 import __main__\n\
+                 def double(x):\n\
+                 \x20   return 2 * x\n\
+                 def main():\n\
+                 \x20   with multiprocessing.get_context('spawn').Pool(1) as pool:\n\
+                 \x20       spawned = pool.map(double, [21])\n\
+                 \x20   with open({report:?}, 'w') as f:\n\
+                 \x20       json.dump({{'argv0': sys.argv[0], 'argv': sys.argv[1:], 'path0': sys.path[0],\n\
+                 \x20                  'main_is_me': getattr(__main__, 'main', None) is main,\n\
+                 \x20                  'spawned': spawned}}, f)\n\
+                 \x20   print('NDJSON_PORT:1', flush=True)\n\
+                 \x20   time.sleep(60)\n\
+                 if __name__ == '__main__':\n\
+                 \x20   main()\n",
+                report = report.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let mut child = ChildProcess::spawn_cached(
+            &python,
+            script.clone(),
+            vec!["--flag".to_string(), "value".to_string()],
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .expect("service starts");
+        let seen: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        let _ = child.graceful_shutdown_signal(2).await;
+        assert_eq!(seen["argv"], serde_json::json!(["--flag", "value"]));
+        assert_eq!(seen["argv0"], serde_json::json!(script.to_string_lossy()));
+        assert_eq!(seen["main_is_me"], serde_json::json!(true), "{seen}");
+        // A `spawn` child re-runs a spec-less `__main__` and finds its
+        // functions; with a spec named `__main__` it skipped that and
+        // the pool hung on a function it could not unpickle.
+        assert_eq!(seen["spawned"], serde_json::json!([42]), "{seen}");
+        assert_eq!(
+            std::path::Path::new(seen["path0"].as_str().unwrap())
+                .canonicalize()
+                .unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
+        let cached = std::fs::read_dir(dir.path().join("__pycache__"))
+            .map(|d| {
+                d.filter_map(Result::ok)
+                    .any(|e| e.file_name().to_string_lossy().starts_with("svc.1234abcd."))
+            })
+            .unwrap_or(false);
+        assert!(cached, "no bytecode cached for the script");
+    }
+
+    /// Under `PYTHONSAFEPATH` (or `-P`, or a `._pth` file) running a
+    /// script adds no directory to `sys.path`, and `sys.path[0]` is the
+    /// standard library's zip, which an embeddable Python imports from.
+    /// The launcher must leave it in place.
+    #[tokio::test]
+    async fn spawn_cached_keeps_sys_path_under_safe_path() {
+        let Some(python) = python() else {
+            eprintln!("skipping: no python");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("svc.py");
+        let report = dir.path().join("report.json");
+        std::fs::write(
+            &script,
+            format!(
+                "import json, sys, time\n\
+                 with open({report:?}, 'w') as f:\n\
+                 \x20   json.dump(sys.path, f)\n\
+                 print('NDJSON_PORT:1', flush=True)\n\
+                 time.sleep(60)\n",
+                report = report.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let direct = std::process::Command::new(&python)
+            .args(["-c", "import json, sys; print(json.dumps(sys.path))"])
+            .env("PYTHONSAFEPATH", "1")
+            .output()
+            .unwrap();
+        let expected: serde_json::Value = serde_json::from_slice(&direct.stdout).unwrap();
+        let mut child = ChildProcess::spawn_cached(
+            &python,
+            script,
+            Vec::new(),
+            None,
+            vec![("PYTHONSAFEPATH".to_string(), "1".to_string())],
+            None,
+        )
+        .await
+        .expect("service starts");
+        let seen: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        let _ = child.graceful_shutdown_signal(2).await;
+        assert_eq!(seen, expected);
     }
 
     #[tokio::test]

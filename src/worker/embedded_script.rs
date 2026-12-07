@@ -162,12 +162,27 @@ fn extract_into(dir: &std::path::Path, name: &str, script_bytes: &str) -> Result
 }
 
 /// Mark a copy as in use, so another version's prune leaves it alone
-/// for `STALE_SCRIPT_AGE` after this spawn. Best effort.
+/// for `STALE_SCRIPT_AGE` after this spawn. Best effort. Only once its
+/// mark is an hour old: Python keys the script's cached bytecode on its
+/// modification time, so touching it on every spawn would recompile it
+/// on every spawn.
 fn touch(path: &std::path::Path) {
+    let fresh = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < TOUCH_INTERVAL);
+    if fresh {
+        return;
+    }
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_modified(std::time::SystemTime::now());
     }
 }
+
+/// How old a copy's mark may get before a spawn renews it, well inside
+/// `STALE_SCRIPT_AGE`.
+const TOUCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Gate pruning behind a per-name once so a long-running station that
 /// spawns many workers / plug services doesn't `read_dir` the runtime
@@ -400,6 +415,39 @@ mod tests {
         assert!(current.exists());
         assert!(worker.exists(), "another script's copy was pruned");
         assert!(legacy.exists(), "an older CLI's un-hashed copy was pruned");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Python keys a script's cached bytecode on its modification time:
+    /// a spawn shortly after another must not change it, or every spawn
+    /// recompiles. A copy marked long ago is marked again, for the prune.
+    #[test]
+    fn a_recent_spawn_keeps_the_modification_time_an_old_one_renews_it() {
+        let dir = temp_dir();
+        let path = extract_into(&dir, "tp_worker.py", "# v1\n").unwrap();
+        let mark = |t: std::time::SystemTime| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap()
+        };
+        let mtime = || std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let recent = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        mark(recent);
+        extract_into(&dir, "tp_worker.py", "# v1\n").unwrap();
+        assert_eq!(mtime(), recent, "a recent copy was touched again");
+
+        let old =
+            std::time::SystemTime::now() - TOUCH_INTERVAL - std::time::Duration::from_secs(60);
+        mark(old);
+        extract_into(&dir, "tp_worker.py", "# v1\n").unwrap();
+        assert!(
+            mtime() > old + TOUCH_INTERVAL,
+            "an old copy was not marked again"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

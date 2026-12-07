@@ -135,6 +135,13 @@ pub struct Worker {
     running_shell: Arc<std::sync::Mutex<RunningShell>>,
     /// Where the interpreter's own stderr lines go.
     stderr_route: Arc<StderrRoute>,
+    /// The station's waiting interpreters: this worker adopts one at
+    /// start, and starts its successor's when it shuts down. `None`
+    /// outside a station loop or `--repeat`.
+    standby: Option<Arc<super::standby::WorkerStandby>>,
+    /// The interpreter this worker last started with, for the
+    /// successor `shutdown` starts.
+    python_cmd: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[derive(Debug, Default)]
@@ -160,10 +167,14 @@ const STDERR_TAIL_LINES: usize = 20;
 /// are log lines of the phase running on the worker, and the last few
 /// are added to the error when the worker dies mid-phase.
 #[derive(Default)]
-struct StderrRoute {
+pub(crate) struct StderrRoute {
     target: std::sync::Mutex<Option<StderrTarget>>,
     tail: std::sync::Mutex<VecDeque<String>>,
     closed: std::sync::atomic::AtomicBool,
+    /// Set on the route of a standby interpreter when a worker adopts
+    /// it: its stderr reader was started before that worker existed,
+    /// and from then on writes to the worker's own route.
+    forward: std::sync::Mutex<Option<Arc<StderrRoute>>>,
 }
 
 struct StderrTarget {
@@ -180,6 +191,16 @@ impl std::fmt::Debug for StderrRoute {
 }
 
 impl StderrRoute {
+    /// Where the reader of this route writes now: the adopting worker's
+    /// route for a standby interpreter, else this one.
+    fn current(self: &Arc<Self>) -> Arc<StderrRoute> {
+        self.forward
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| Arc::clone(self))
+    }
+
     fn begin(&self, job: &Job, sink: &Arc<dyn EventSink>) {
         self.tail.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.target.lock().unwrap_or_else(|e| e.into_inner()) = Some(StderrTarget {
@@ -470,13 +491,30 @@ impl Worker {
             procedure_env: Vec::new(),
             running_shell: Arc::default(),
             stderr_route: Arc::default(),
+            standby: None,
+            python_cmd: Arc::default(),
         }
+    }
+
+    /// Builder: the station's waiting interpreters (see
+    /// [`super::standby`]). A debug worker never uses them: its
+    /// interpreter must start with the debug listener.
+    pub fn with_standby(mut self, standby: Option<Arc<super::standby::WorkerStandby>>) -> Self {
+        self.set_standby(standby);
+        self
+    }
+
+    pub fn set_standby(&mut self, standby: Option<Arc<super::standby::WorkerStandby>>) {
+        self.standby = standby.filter(|_| self.debug_port.is_none());
     }
 
     /// Builder: mark this worker as a debug worker (adds TP_DEBUG +
     /// TP_DEBUG_PORT to the subprocess env at spawn). `None` = no debug.
     pub fn with_debug_port(mut self, debug_port: Option<u16>) -> Self {
         self.debug_port = debug_port;
+        if debug_port.is_some() {
+            self.standby = None;
+        }
         self
     }
 
@@ -517,19 +555,22 @@ impl Worker {
         python_cmd: &str,
     ) -> Result<(), String> {
         self.start.send_replace(WorkerStart::Starting);
-        match Self::spawn_process(
+        *self.python_cmd.lock().unwrap_or_else(|e| e.into_inner()) = Some(python_cmd.to_string());
+        match Self::obtain_process(
             self.id,
             &self.procedure_dir,
             python_cmd,
             self.debug_port,
             &self.procedure_env,
             Arc::clone(&self.stderr_route),
+            self.standby.clone(),
         )
         .await
         {
             Ok(process) => {
                 *self.inner.write().await = Some(process);
                 self.start.send_replace(WorkerStart::Ready);
+                self.start_successor();
                 Ok(())
             }
             Err(e) => {
@@ -553,21 +594,32 @@ impl Worker {
         let inner = Arc::clone(&self.inner);
         let start = Arc::clone(&self.start);
         let stderr_route = Arc::clone(&self.stderr_route);
+        let standby = self.standby.clone();
+        let standby_for_successor = self.standby.clone();
+        *self.python_cmd.lock().unwrap_or_else(|e| e.into_inner()) = Some(python_cmd.clone());
         tokio::spawn(async move {
             let _settle = SettleOnDrop(Arc::clone(&start));
-            match Self::spawn_process(
+            match Self::obtain_process(
                 id,
                 &procedure_dir,
                 &python_cmd,
                 debug_port,
                 &procedure_env,
                 stderr_route,
+                standby,
             )
             .await
             {
                 Ok(process) => {
                     *inner.write().await = Some(process);
                     start.send_replace(WorkerStart::Ready);
+                    Self::start_successor_for(
+                        standby_for_successor,
+                        id,
+                        procedure_dir,
+                        python_cmd,
+                        procedure_env,
+                    );
                 }
                 Err(e) => {
                     start.send_replace(WorkerStart::Failed(e));
@@ -632,6 +684,134 @@ impl Worker {
         .await;
     }
 
+    /// The worker's interpreter: the one waiting in `standby` for this
+    /// exact spawn if there is one and it is still up, else a fresh one.
+    /// A standby spawn still in flight is awaited rather than doubled: it
+    /// started earlier, so it is ready sooner than a new one would be.
+    async fn obtain_process(
+        id: usize,
+        procedure_dir: &Path,
+        python_cmd: &str,
+        debug_port: Option<u16>,
+        procedure_env: &[(String, String)],
+        stderr_route: Arc<StderrRoute>,
+        standby: Option<Arc<super::standby::WorkerStandby>>,
+    ) -> Result<ChildProcess, String> {
+        if let (Some(standby), None) = (&standby, debug_port) {
+            if let Some(key) = Self::standby_key(id, procedure_dir, python_cmd, procedure_env) {
+                if let Some(pending) = standby.take(id, &key) {
+                    match pending.await {
+                        Ok(Ok(mut ready)) => {
+                            if matches!(ready.process.process.try_wait(), Ok(None)) {
+                                stderr_route
+                                    .closed
+                                    .store(false, std::sync::atomic::Ordering::Release);
+                                *ready
+                                    .stderr
+                                    .forward
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) =
+                                    Some(Arc::clone(&stderr_route));
+                                log::debug!("Worker {id} adopted a standby interpreter");
+                                return Ok(ready.process);
+                            }
+                            log::debug!("Worker {id}: standby interpreter exited, spawning");
+                        }
+                        Ok(Err(e)) => log::debug!("Worker {id}: standby spawn failed: {e}"),
+                        Err(_) => log::debug!("Worker {id}: standby spawn dropped"),
+                    }
+                }
+            }
+        }
+        Self::spawn_process(
+            id,
+            procedure_dir,
+            python_cmd,
+            debug_port,
+            procedure_env,
+            stderr_route,
+        )
+        .await
+    }
+
+    /// `standby::spawn_key` of the spawn `spawn_process` would make.
+    fn standby_key(
+        id: usize,
+        procedure_dir: &Path,
+        python_cmd: &str,
+        procedure_env: &[(String, String)],
+    ) -> Option<String> {
+        let dir = crate::path_utils::canonicalize_for_spawn(procedure_dir).ok()?;
+        let script = Self::find_worker_script_cli().ok()?;
+        let env = build_worker_env(id, None, procedure_env);
+        Some(super::standby::spawn_key(python_cmd, &dir, &script, &env))
+    }
+
+    /// Start the interpreter the next run's worker `id` will adopt, if
+    /// this worker belongs to a station and none is waiting already.
+    fn start_successor(&self) {
+        let Some(python_cmd) = self
+            .python_cmd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        Self::start_successor_for(
+            self.standby.clone(),
+            self.id,
+            self.procedure_dir.clone(),
+            python_cmd,
+            self.procedure_env.clone(),
+        );
+    }
+
+    /// `start_successor` from a worker's parts. Called as soon as a
+    /// worker's own interpreter is up, so the successor spawns while
+    /// this run's phases execute, not after: back-to-back runs leave
+    /// no time for it in between.
+    fn start_successor_for(
+        standby: Option<Arc<super::standby::WorkerStandby>>,
+        id: usize,
+        procedure_dir: PathBuf,
+        python_cmd: String,
+        procedure_env: crate::procedure_env::ProcedureEnv,
+    ) {
+        let Some(standby) = standby else {
+            return;
+        };
+        let Some(key) = Self::standby_key(id, &procedure_dir, &python_cmd, &procedure_env) else {
+            return;
+        };
+        if standby.contains(id, &key) {
+            return;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if !standby.offer(id, key, rx) {
+            return;
+        }
+        tokio::spawn(async move {
+            let route: Arc<StderrRoute> = Arc::default();
+            let spawned = Self::spawn_process(
+                id,
+                &procedure_dir,
+                &python_cmd,
+                None,
+                &procedure_env,
+                Arc::clone(&route),
+            )
+            .await
+            .map(|process| super::standby::Ready {
+                process,
+                stderr: route,
+            });
+            // A receiver gone (cleared, host dropped) drops the process
+            // returned here, which kills it.
+            let _ = tx.send(spawned);
+        });
+    }
+
     async fn spawn_process(
         id: usize,
         procedure_dir: &Path,
@@ -656,7 +836,7 @@ impl Worker {
 
         let env_vars = build_worker_env(id, debug_port, procedure_env);
 
-        let process = ChildProcess::spawn(
+        let process = ChildProcess::spawn_cached(
             python_cmd,
             worker_script,
             vec![
@@ -1480,13 +1660,20 @@ impl Worker {
         self.settle_start().await;
         let mut inner = self.inner.write().await;
 
-        if let Some(ref mut process) = *inner {
+        let result = if let Some(ref mut process) = *inner {
             let result = process.graceful_shutdown_signal(5).await;
             inner.take();
             result
         } else {
             Ok(())
-        }
+        };
+        drop(inner);
+        // Usually started already when this worker came up; this one
+        // covers a successor dropped since (a changed key replaced it).
+        // Only on a normal end: a killed worker belongs to a stop, often
+        // the station's own exit.
+        self.start_successor();
+        result
     }
 
     pub async fn force_shutdown(&mut self) -> Result<(), String> {
@@ -1578,6 +1765,7 @@ impl Worker {
 
     fn spawn_stderr_reader_static(worker_id: usize, stderr: ChildStderr, route: Arc<StderrRoute>) {
         route
+            .current()
             .closed
             .store(false, std::sync::atomic::Ordering::Release);
         tokio::spawn(async move {
@@ -1589,7 +1777,7 @@ impl Worker {
                     Ok(Some(line)) => {
                         let trimmed = line.trim();
                         if !trimmed.is_empty() {
-                            route.line(worker_id, trimmed);
+                            route.current().line(worker_id, trimmed);
                         }
                     }
                     Err(e) => {
@@ -1603,6 +1791,7 @@ impl Worker {
                 }
             }
             route
+                .current()
                 .closed
                 .store(true, std::sync::atomic::Ordering::Release);
         });
@@ -2607,6 +2796,26 @@ fn merge_unit_info(
 #[cfg(test)]
 mod debug_env_tests {
     use super::build_worker_env;
+
+    /// A debug worker's interpreter starts with the debug listener: it
+    /// never adopts a waiting interpreter nor leaves one, whichever
+    /// order the builders run in.
+    #[test]
+    fn a_debug_worker_takes_no_part_in_the_standby() {
+        let standby = Some(std::sync::Arc::new(
+            super::super::standby::WorkerStandby::new(),
+        ));
+        let debug_then_standby = super::Worker::new(0, std::path::PathBuf::from("/tmp"))
+            .with_debug_port(Some(5678))
+            .with_standby(standby.clone());
+        assert!(debug_then_standby.standby.is_none());
+        let standby_then_debug = super::Worker::new(0, std::path::PathBuf::from("/tmp"))
+            .with_standby(standby.clone())
+            .with_debug_port(Some(5678));
+        assert!(standby_then_debug.standby.is_none());
+        let plain = super::Worker::new(0, std::path::PathBuf::from("/tmp")).with_standby(standby);
+        assert!(plain.standby.is_some());
+    }
 
     #[test]
     fn no_debug_port_sets_only_worker_id() {
