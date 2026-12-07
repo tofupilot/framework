@@ -205,6 +205,35 @@ pub(crate) fn kill_process_group(id: u32) {
     }
 }
 
+/// Run `spawn` while no other child is being spawned by this process.
+///
+/// macOS only. command-group sets the process group with a `pre_exec`
+/// closure, which takes std off `posix_spawn` and onto fork+exec. std
+/// then reports exec failures through a pipe it opens with `pipe()` and
+/// marks close-on-exec in a second call (macOS has no `pipe2`). A sibling
+/// forked by another thread between those two calls inherits the write
+/// end, and the first `spawn()` blocks until that sibling exits: with
+/// long-lived workers started in parallel, ~1 run in 30 stalled until
+/// the 120 s readiness deadline. Linux (`pipe2(O_CLOEXEC)`) and Windows
+/// (std's own spawn lock) cannot leak the pipe, so they skip the lock.
+/// Held for the `spawn()` call only, never while the child starts up.
+///
+/// A `std` mutex on purpose: `spawn()` is a blocking call that already
+/// holds its thread for the fork and exec, and the wait for the lock is
+/// as short.
+pub(crate) fn spawn_serialized<T>(spawn: impl FnOnce() -> T) -> T {
+    #[cfg(target_vendor = "apple")]
+    {
+        static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        spawn()
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        spawn()
+    }
+}
+
 /// A managed child process that advertises an NDJSON TCP port on stdout.
 #[derive(Debug)]
 pub struct ChildProcess {
@@ -331,53 +360,35 @@ impl ChildProcess {
         }
     }
 
-    /// Graceful shutdown by sending SIGTERM-like signal, poll for exit, kill if needed.
+    /// Graceful shutdown: SIGTERM the process group, wait for it to exit,
+    /// SIGKILL it after `timeout_secs`.
+    ///
+    /// Windows has no SIGTERM to send and `tp_worker.py` no shutdown
+    /// request: nothing would make the worker exit, so waiting only
+    /// delays the kill. It is killed at once, which is what SIGTERM does
+    /// to it on unix (it installs no handler).
     pub async fn graceful_shutdown_signal(&mut self, timeout_secs: u64) -> Result<(), String> {
-        // Try to kill gracefully first
-        let max_wait = Duration::from_secs(timeout_secs);
-        let poll_interval = Duration::from_millis(100);
-        let mut waited = Duration::ZERO;
-
-        // Send SIGTERM on Unix
+        #[cfg(not(unix))]
+        {
+            let _ = timeout_secs;
+            if let Err(e) = self.force_kill().await {
+                log::debug!("{e}");
+            }
+            Ok(())
+        }
         #[cfg(unix)]
-        if let Some(id) = self.process.inner().id() {
-            if let Ok(pid) = i32::try_from(id) {
-                let _ = signal::kill(Pid::from_raw(-pid), Signal::SIGTERM);
-            }
-        }
-
-        while waited < max_wait {
-            match self.process.try_wait() {
-                Ok(Some(_status)) => {
-                    self.forget_group();
-                    return Ok(());
-                }
-                Ok(None) => {
-                    tokio::time::sleep(poll_interval).await;
-                    waited += poll_interval;
-                }
-                Err(e) => {
-                    log::debug!("Error checking process: {}", e);
-                    break;
+        {
+            if let Some(id) = self.process.inner().id() {
+                if let Ok(pid) = i32::try_from(id) {
+                    let _ = signal::kill(Pid::from_raw(-pid), Signal::SIGTERM);
                 }
             }
+            self.wait_or_kill(Duration::from_secs(timeout_secs)).await;
+            Ok(())
         }
-
-        log::debug!(
-            "Process did not exit after {:.1}s, killing process group",
-            max_wait.as_secs_f32()
-        );
-
-        if let Err(e) = self.process.kill().await {
-            log::debug!("Failed to kill process group: {}", e);
-        }
-
-        let _ = tokio::time::timeout(Duration::from_millis(500), self.process.wait()).await;
-
-        Ok(())
     }
 
-    /// Graceful shutdown - sends a custom RPC-like shutdown, polls for exit, kills if needed.
+    /// Graceful shutdown - sends a custom RPC-like shutdown, waits for exit, kills if needed.
     pub async fn graceful_shutdown<F, Fut>(
         &mut self,
         shutdown_fn: F,
@@ -388,40 +399,31 @@ impl ChildProcess {
         Fut: std::future::Future<Output = Result<(), String>>,
     {
         shutdown_fn().await.ok();
+        self.wait_or_kill(Duration::from_secs(timeout_secs)).await;
+        Ok(())
+    }
 
-        let max_wait = Duration::from_secs(timeout_secs);
-        let poll_interval = Duration::from_millis(100);
-        let mut waited = Duration::ZERO;
-
-        while waited < max_wait {
-            match self.process.try_wait() {
-                Ok(Some(_status)) => {
-                    self.forget_group();
-                    return Ok(());
-                }
-                Ok(None) => {
-                    tokio::time::sleep(poll_interval).await;
-                    waited += poll_interval;
-                }
-                Err(e) => {
-                    log::debug!("Error checking process: {}", e);
-                    break;
-                }
+    /// Wait for the child to exit, up to `max_wait`, then kill its group.
+    /// Woken by the exit itself, not polled: a worker exits in about 1 ms,
+    /// and the next run waits for this teardown.
+    async fn wait_or_kill(&mut self, max_wait: Duration) {
+        match tokio::time::timeout(max_wait, self.process.wait()).await {
+            Ok(Ok(_status)) => {
+                self.forget_group();
+                return;
             }
+            Ok(Err(e)) => log::debug!("Error waiting for process: {}", e),
+            Err(_) => log::debug!(
+                "Process did not exit after {:.1}s, killing process group",
+                max_wait.as_secs_f32()
+            ),
         }
-
-        log::debug!(
-            "Process did not exit after {:.1}s, killing process group",
-            max_wait.as_secs_f32()
-        );
 
         if let Err(e) = self.process.kill().await {
             log::debug!("Failed to kill process group: {}", e);
         }
 
         let _ = tokio::time::timeout(Duration::from_millis(500), self.process.wait()).await;
-
-        Ok(())
     }
 
     /// Force kill - immediately kills the process group
@@ -483,6 +485,197 @@ mod tests {
     // that crashes or prints garbage classifies as `BadLine` (diagnosable
     // crash), while a child that stays alive without ever writing — the
     // shape that used to hang `initialize()` forever — becomes `TimedOut`.
+
+    /// An interpreter that runs, or `None` (the test is skipped). `python`
+    /// first on Windows: there `python3` can be the Store alias.
+    fn python() -> Option<String> {
+        let candidates: &[&str] = if cfg!(windows) {
+            &["python", "python3"]
+        } else {
+            &["python3", "python"]
+        };
+        candidates.iter().find_map(|c| {
+            let out = std::process::Command::new(c)
+                .args(["-c", "import sys; print(sys.executable)"])
+                .output()
+                .ok()?;
+            let path = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            (out.status.success() && !path.is_empty()).then_some(path)
+        })
+    }
+
+    /// A child that announces a port and then sleeps for a minute, the
+    /// way an idle worker waits in `accept()`. `prelude` runs first.
+    fn sleeper(dir: &std::path::Path, prelude: &str) -> PathBuf {
+        let script = dir.join("sleeper.py");
+        std::fs::write(
+            &script,
+            format!("{prelude}\nimport time\nprint('NDJSON_PORT:1', flush=True)\ntime.sleep(60)\n"),
+        )
+        .unwrap();
+        script
+    }
+
+    async fn spawn_sleeper(python: &str, script: &std::path::Path) -> ChildProcess {
+        ChildProcess::spawn(
+            python,
+            script.to_path_buf(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .expect("sleeper starts")
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_returns_as_soon_as_the_child_exits() {
+        let Some(python) = python() else {
+            eprintln!("skipping: no python");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let script = sleeper(dir.path(), "");
+        // Unix: SIGTERM ends the child at once. Windows: killed directly,
+        // where it used to wait out the caller's 1 s timeout every run.
+        let bound = if cfg!(unix) {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(500)
+        };
+        for _ in 0..3 {
+            let mut child = spawn_sleeper(&python, &script).await;
+            let started = std::time::Instant::now();
+            child.graceful_shutdown_signal(5).await.unwrap();
+            let took = started.elapsed();
+            assert!(took < bound, "graceful shutdown took {took:?}");
+            assert!(
+                child.process.try_wait().unwrap().is_some(),
+                "child still running"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn graceful_shutdown_kills_a_child_that_ignores_sigterm() {
+        let Some(python) = python() else {
+            eprintln!("skipping: no python");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let script = sleeper(
+            dir.path(),
+            "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)",
+        );
+        let mut child = spawn_sleeper(&python, &script).await;
+        let started = std::time::Instant::now();
+        child.graceful_shutdown_signal(1).await.unwrap();
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(1) && took < Duration::from_secs(3),
+            "killed after {took:?}"
+        );
+        assert!(
+            child.process.try_wait().unwrap().is_some(),
+            "child survived the kill"
+        );
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_with_a_request_returns_as_soon_as_the_child_exits() {
+        let Some(python) = python() else {
+            eprintln!("skipping: no python");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let script = sleeper(dir.path(), "");
+        let mut child = spawn_sleeper(&python, &script).await;
+        let id = child.process.inner().id().unwrap();
+        let started = std::time::Instant::now();
+        // The request a plug service gets, standing in for its Shutdown RPC.
+        child
+            .graceful_shutdown(
+                || async move {
+                    kill_process_group(id);
+                    Ok(())
+                },
+                3,
+            )
+            .await
+            .unwrap();
+        // Windows kills through `taskkill`, a process of its own. Both
+        // bounds stay under the 3 s the shutdown would otherwise wait.
+        let bound = if cfg!(unix) {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(2)
+        };
+        let took = started.elapsed();
+        assert!(took < bound, "graceful shutdown took {took:?}");
+    }
+
+    /// The macOS spawn stall: a `spawn()` held until a long-lived sibling,
+    /// forked by another thread at the same moment, exited. Spawns 8
+    /// children at once, `rounds` times, keeps them all alive until the
+    /// round is over, and times `spawn()` alone (not the interpreter's
+    /// startup).
+    #[cfg(unix)]
+    async fn spawn_in_parallel(rounds: usize) {
+        use crate::worker::runtime::python::PythonCommandBuilder;
+        let Some(python) = python() else {
+            eprintln!("skipping: no python");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let script = sleeper(dir.path(), "");
+        for round in 0..rounds {
+            let spawns: Vec<_> = (0..8)
+                .map(|_| {
+                    let (python, script) = (python.clone(), script.clone());
+                    tokio::spawn(async move {
+                        let started = std::time::Instant::now();
+                        let child = PythonCommandBuilder::new(&python)
+                            .with_stdio(Stdio::null(), Stdio::null(), Stdio::null())
+                            .arg(&script)
+                            .spawn()
+                            .expect("spawn");
+                        (started.elapsed(), child)
+                    })
+                })
+                .collect();
+            let mut alive = Vec::new();
+            for spawn in spawns {
+                let (took, child) = spawn.await.unwrap();
+                assert!(
+                    took < Duration::from_secs(1),
+                    "round {round}: spawn() blocked for {took:?}"
+                );
+                alive.push(child);
+            }
+            // Unix ignores `kill_on_drop`: the group is killed here.
+            for mut child in alive {
+                let _ = child.kill().await;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn spawns_in_parallel_do_not_wait_for_each_other() {
+        spawn_in_parallel(20).await;
+    }
+
+    /// The same, long enough to catch the race on a Mac (about 1 run in
+    /// 30 stalled). Run by hand there:
+    /// `cargo test spawn_in_parallel_soak -- --ignored`.
+    #[cfg(target_vendor = "apple")]
+    #[ignore]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn spawn_in_parallel_soak() {
+        spawn_in_parallel(200).await;
+    }
 
     #[tokio::test(start_paused = true)]
     async fn handshake_parses_port_line() {

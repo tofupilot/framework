@@ -120,7 +120,7 @@ async fn poll_plug_ready(
     mut exited: impl FnMut() -> Option<String>,
 ) -> Result<Option<PlugIdentity>, String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let poll_interval = std::time::Duration::from_millis(100);
+    let mut poll_interval = READY_POLL_FIRST;
     // Where the last probe found the plug: names the step that ran out.
     let mut stage: Option<String> = None;
 
@@ -167,7 +167,19 @@ async fn poll_plug_ready(
         }
 
         tokio::time::sleep(poll_interval).await;
+        poll_interval = next_ready_poll(poll_interval);
     }
+}
+
+/// Wait before the second readiness probe. Most plug `__init__`s finish
+/// within a few ms, and every run-scoped plug waits for readiness on
+/// every run.
+const READY_POLL_FIRST: std::time::Duration = std::time::Duration::from_millis(5);
+/// The wait between probes once doubled up to it, for a slow instrument.
+const READY_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn next_ready_poll(current: std::time::Duration) -> std::time::Duration {
+    (current * 2).min(READY_POLL_MAX)
 }
 
 /// Manager for individual plug service processes
@@ -682,6 +694,52 @@ mod tests {
             }
         });
         port
+    }
+
+    #[test]
+    fn readiness_probes_back_off_from_5_ms_to_100_ms() {
+        let mut waits = vec![READY_POLL_FIRST];
+        while waits.len() < 8 {
+            waits.push(next_ready_poll(*waits.last().unwrap()));
+        }
+        let ms: Vec<u128> = waits.iter().map(|d| d.as_millis()).collect();
+        assert_eq!(ms, [5, 10, 20, 40, 80, 100, 100, 100]);
+    }
+
+    /// A service that answers "initializing" until `ready_after`, then ready.
+    async fn service_ready_after(ready_after: Duration) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ready_at = tokio::time::Instant::now() + ready_after;
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut request = String::new();
+                let _ = BufReader::new(&mut conn).read_line(&mut request).await;
+                let line = if tokio::time::Instant::now() >= ready_at {
+                    r#"{"success": true}"#
+                } else {
+                    r#"{"success": false, "initializing": true}"#
+                };
+                let _ = conn.write_all(format!("{line}\n").as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_plug_that_is_ready_within_ms_is_seen_within_ms() {
+        let port = service_ready_after(Duration::from_millis(10)).await;
+        let started = std::time::Instant::now();
+        poll_plug_ready(port, "camera", Duration::from_secs(3), || None)
+            .await
+            .unwrap();
+        // Probes at 0, 5, 15, 35 ms: ready by the third or fourth. A fixed
+        // 100 ms poll took at least 100 ms here.
+        let took = started.elapsed();
+        assert!(
+            took < Duration::from_millis(80),
+            "ready seen after {took:?}"
+        );
     }
 
     #[tokio::test]

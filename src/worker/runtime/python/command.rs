@@ -103,7 +103,7 @@ impl PythonCommandBuilder {
         {
             let mut group = self.cmd.group();
             group.kill_on_drop(true);
-            group.spawn()
+            crate::plugs::process::spawn_serialized(|| group.spawn())
         }
     }
 }

@@ -129,7 +129,7 @@ impl ShellCommandBuilder {
         // Windows only: closes the Job Object on drop. command_group
         // ignores it on unix, where `ShellChild`'s Drop does the kill.
         group.kill_on_drop(true);
-        let child = group.spawn()?;
+        let child = crate::plugs::process::spawn_serialized(|| group.spawn())?;
         let group_id = child.id();
         if let Some(id) = group_id {
             crate::plugs::process::register_group(id);

@@ -5,6 +5,7 @@ use crate::measurements::issue::{DeclaredPart, MatchIssue};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use validator::Validate;
 
 pub use super::sequence::{
@@ -645,7 +646,7 @@ fn unresolved_imports(file: &Path, source: &str, procedure_dir: &Path) -> Vec<(S
         } else {
             (base.with_extension("py"), PathBuf::new())
         };
-        let Ok(text) = std::fs::read_to_string(&target) else {
+        let Some(text) = super::pysource::read_source(&target) else {
             // No such module at all, where its package is (`lib/` has no
             // `nothere`): a ModuleNotFoundError. A folder (a namespace
             // package) or a compiled module is something Python imports.
@@ -733,14 +734,14 @@ fn has_module_file(dir: &Path, name: &str) -> bool {
 /// is defined here or comes from outside the procedure.
 fn follow_import(
     file: &Path,
-    source: String,
+    source: Rc<str>,
     name: &str,
     procedure_dir: &Path,
-) -> (PathBuf, String, String) {
+) -> (PathBuf, Rc<str>, String) {
     let (mut file, mut source, mut name) = (file.to_path_buf(), source, name.to_string());
     for _ in 0..4 {
-        if super::pysource::top_level_functions(&source).contains(&name)
-            || super::pysource::top_level_classes(&source).contains(&name)
+        if super::pysource::defines_top_level_function(&source, &name)
+            || super::pysource::defines_top_level_class(&source, &name)
         {
             break;
         }
@@ -764,7 +765,7 @@ fn follow_import(
         } else {
             base.join("__init__.py")
         };
-        let Ok(text) = std::fs::read_to_string(&target) else {
+        let Some(text) = super::pysource::read_source(&target) else {
             break;
         };
         (file, source, name) = (target, text, original);
@@ -781,9 +782,9 @@ pub const PLUG_PROXY_OWN: &[&str] = &["call", "deadline"];
 /// lookup order for single inheritance). `None` when the hierarchy cannot
 /// be known: an installed class, a base from outside the procedure, a
 /// `__getattr__`, methods attached with `setattr`.
-fn plug_classes(plug: &PlugDefinition, procedure_dir: &Path) -> Option<Vec<(String, String)>> {
+fn plug_classes(plug: &PlugDefinition, procedure_dir: &Path) -> Option<Vec<(Rc<str>, String)>> {
     let (file, class) = plug.python.parse(procedure_dir).ok()?;
-    let source = std::fs::read_to_string(&file).ok()?;
+    let source = super::pysource::read_source(&file)?;
     let mut classes = Vec::new();
     let mut pending = std::collections::VecDeque::from([(file, source, class)]);
     while let Some((file, source, class)) = pending.pop_front() {
@@ -820,7 +821,7 @@ fn plug_classes(plug: &PlugDefinition, procedure_dir: &Path) -> Option<Vec<(Stri
 
 /// Every name a plug's class has: its own and those of its bases in the
 /// procedure.
-fn plug_class_members(classes: &[(String, String)]) -> HashSet<String> {
+fn plug_class_members(classes: &[(Rc<str>, String)]) -> HashSet<String> {
     classes
         .iter()
         .filter_map(|(source, class)| super::pysource::class_members(source, class))
@@ -830,7 +831,7 @@ fn plug_class_members(classes: &[(String, String)]) -> HashSet<String> {
 
 /// Whether `name` on the plug's class is a property: decided by the first
 /// class of the lookup order that binds it, as Python does.
-fn plug_member_is_property(classes: &[(String, String)], name: &str) -> bool {
+fn plug_member_is_property(classes: &[(Rc<str>, String)], name: &str) -> bool {
     classes
         .iter()
         .find(|(source, class)| {
@@ -844,7 +845,7 @@ fn plug_member_is_property(classes: &[(String, String)], name: &str) -> bool {
 /// The parameters of the plug method `method`, from the first class of
 /// the lookup order that defines it.
 fn plug_method_signature(
-    classes: &[(String, String)],
+    classes: &[(Rc<str>, String)],
     method: &str,
 ) -> Option<super::pysource::MethodSignature> {
     classes
@@ -890,7 +891,7 @@ fn positional_call(
 /// the procedure (`class Fixture(Instrument)`) read from that base.
 fn class_init_signature(
     file: &Path,
-    source: String,
+    source: Rc<str>,
     class: &str,
     procedure_dir: &Path,
 ) -> Option<super::pysource::InitSignature> {
@@ -4143,6 +4144,14 @@ impl ProcedureDefinition {
         procedure_dir: &Path,
         main_filter: Option<&HashSet<String>>,
     ) -> Vec<RefProblem> {
+        super::pysource::memoised(|| self.resolve_runtime_refs_uncached(procedure_dir, main_filter))
+    }
+
+    fn resolve_runtime_refs_uncached(
+        &self,
+        procedure_dir: &Path,
+        main_filter: Option<&HashSet<String>>,
+    ) -> Vec<RefProblem> {
         use super::pysource;
 
         // The dotted-class spelling (`plugs.psu.PowerSupply` for class
@@ -4253,7 +4262,7 @@ impl ProcedureDefinition {
                             // names at import (lazy exports): what it
                             // offers cannot be read from the text.
                             (Some(file), Some((_, class)))
-                                if !std::fs::read_to_string(&file).is_ok_and(|t| {
+                                if !super::pysource::read_source(&file).is_some_and(|t| {
                                     t.lines().any(|l| l.starts_with("def __getattr__("))
                                 }) =>
                             {
@@ -4323,7 +4332,7 @@ impl ProcedureDefinition {
                     ));
                 }
                 // Unreadable (permissions, binary): cannot tell, say nothing.
-                let Ok(source) = std::fs::read_to_string(&file) else {
+                let Some(source) = pysource::read_source(&file) else {
                     continue;
                 };
                 let classes = pysource::top_level_classes(&source);
@@ -4732,9 +4741,9 @@ impl ProcedureDefinition {
                             .as_ref()
                             .and_then(|p| p.resolve_path(procedure_dir).ok())
                             .and_then(|(file, callable)| {
-                                let source = std::fs::read_to_string(file).ok()?;
+                                let source = super::pysource::read_source(&file)?;
                                 (!super::pysource::hands_off_ui(&source, &callable))
-                                    .then_some(source)
+                                    .then(|| source.to_string())
                             }),
                     );
                     problems.extend(panel_problems(
@@ -4951,7 +4960,7 @@ impl ProcedureDefinition {
                                     hint: None,
                                 });
                             }
-                        } else if let Ok(written) = std::fs::read_to_string(&file) {
+                        } else if let Some(written) = pysource::read_source(&file) {
                             // A phase of a sequence file that is itself
                             // outside the shipped tree: that file is the
                             // finding (`sequence_outside_root`), not each
@@ -5387,13 +5396,13 @@ impl ProcedureDefinition {
                                     });
                                 }
                             }
-                            let functions = pysource::top_level_functions(&source);
                             // A `def` the line scan sees but `binds_top_level`
                             // does not: a syntax error earlier in the file
                             // threw the scan off. The syntax error says so.
                             if !pysource::binds_top_level(&source, &callable)
-                                && !functions.contains(&callable)
+                                && !pysource::defines_top_level_function(&source, &callable)
                             {
+                                let functions = pysource::top_level_functions(&source);
                                 // The whole reference, as `hint` replaces the
                                 // `python:` value; a sequence's phase was
                                 // rewritten from its own file, which keeps
@@ -5662,7 +5671,7 @@ impl ProcedureDefinition {
             if !seen.insert(file.clone()) {
                 continue;
             }
-            let Ok(source) = std::fs::read_to_string(&file) else {
+            let Some(source) = super::pysource::read_source(&file) else {
                 continue;
             };
             for (module, name) in unresolved_imports(&file, &source, procedure_dir) {
@@ -6906,6 +6915,68 @@ pub struct SelectOption {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The memo is a cache only: with it on, the check finds exactly what
+    /// it finds with every file read and scanned again for each phase.
+    /// Many phases in one file, a re-exporting package, a plug with an
+    /// unknown config key and a few broken references, so the memoised
+    /// lookups are taken on their found and their not-found paths.
+    #[test]
+    fn the_memo_does_not_change_what_the_reference_check_finds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("phases/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("plugs")).unwrap();
+        let mut steps = String::new();
+        let mut yaml = String::from(
+            "name: Memo\nplugs:\n  - key: psu\n    name: PSU\n    python: plugs.psu:Psu\n    with:\n      voltag: 1\nmain:\n",
+        );
+        for i in 0..40 {
+            steps.push_str(&format!(
+                "def p{i}(measurements, psu, gain=1):\n    \"\"\"Phase {i}.\"\"\"\n    psu.set({i})\n    measurements.m{i} = {i}\n\n"
+            ));
+            yaml.push_str(&format!(
+                "  - key: p{i}\n    name: P{i}\n    python: phases.steps:p{i}\n    measurements:\n      - key: m{i}\n        name: M{i}\n"
+            ));
+        }
+        // Broken on purpose: a missing function, a typo of one, an unknown
+        // `with:` key, and a function reached through a package re-export.
+        yaml.push_str("  - key: gone\n    name: Gone\n    python: phases.steps:nowhere\n");
+        yaml.push_str("  - key: typo\n    name: Typo\n    python: phases.steps:p_1\n");
+        yaml.push_str(
+            "  - key: kw\n    name: Kw\n    python: phases.steps:p1\n    with:\n      gian: 2\n",
+        );
+        yaml.push_str("  - key: re\n    name: Re\n    python: phases.pkg:helper\n");
+        std::fs::write(root.join("phases/steps.py"), steps).unwrap();
+        std::fs::write(
+            root.join("phases/pkg/__init__.py"),
+            "from .impl import helper\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("phases/pkg/impl.py"),
+            "def helper(x):\n    pass\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("plugs/psu.py"),
+            "class Psu:\n    def __init__(self, voltage=0):\n        pass\n\n    def set(self, v):\n        pass\n",
+        )
+        .unwrap();
+        let path = root.join("procedure.yaml");
+        std::fs::write(&path, yaml).unwrap();
+        let def = crate::procedure::loader::load_procedure_definition(&path).unwrap();
+
+        let memoised = def.resolve_runtime_refs(root, None);
+        let fresh = def.resolve_runtime_refs_uncached(root, None);
+        assert_eq!(memoised, fresh);
+        for expected in ["nowhere", "p_1", "gian", "voltag"] {
+            assert!(
+                memoised.iter().any(|p| p.message.contains(expected)),
+                "no finding names `{expected}`: {memoised:#?}"
+            );
+        }
+    }
 
     // The run loads the file `get_module` names and calls the function
     // `get_callable_name` names, `validate` checks the ones `resolve_path`

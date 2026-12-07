@@ -28,10 +28,156 @@
 
 use regex::Regex;
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 
 fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("static regex"))
+}
+
+/// A regex built around a name, compiled once per pattern: the reference
+/// check builds the same ones for every phase of a file. `None` when the
+/// pattern does not compile.
+fn dynamic(pattern: String) -> Option<Regex> {
+    // Names change as an author types in Studio: a long-lived process
+    // would otherwise keep every one it ever saw.
+    const MAX: usize = 1024;
+    static CACHE: OnceLock<Mutex<HashMap<String, Regex>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(found) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pattern)
+    {
+        return Some(found.clone());
+    }
+    let compiled = Regex::new(&pattern).ok()?;
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX {
+        cache.clear();
+    }
+    cache.insert(pattern, compiled.clone());
+    Some(compiled)
+}
+
+/// One scan of a whole text whose result a [`memoised`] pass keeps. The
+/// implementing type is the key, so two scans cannot share a slot.
+trait Scan: 'static {
+    type Out: 'static;
+    fn scan(content: &str) -> Self::Out;
+}
+
+/// The scans already run on one text.
+#[derive(Default)]
+struct Scans(HashMap<std::any::TypeId, Rc<dyn std::any::Any>>);
+
+/// What one pass of the reference check has already read and scanned. A
+/// procedure with many phases in one file used to read and rescan that
+/// file for every phase. Lives only for the pass: a file edited between
+/// two runs is read afresh.
+#[derive(Default)]
+struct Memo {
+    files: HashMap<PathBuf, Option<Rc<str>>>,
+    /// Scans of a text [`read_source`] returned, by its address and length.
+    /// The memo holds that text for the whole pass, so no other text can
+    /// take its address, and a lookup costs nothing next to hashing it.
+    read: HashMap<(usize, usize), Scans>,
+    /// Scans of any other text (a class's view of a file), by content.
+    other: HashMap<Box<str>, Scans>,
+}
+
+thread_local! {
+    static MEMO: RefCell<Option<Memo>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with the memo on, for this thread. A call inside another one
+/// shares the outer memo; the outermost one turns it off, panic or not.
+pub(crate) fn memoised<R>(f: impl FnOnce() -> R) -> R {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            MEMO.with(|m| *m.borrow_mut() = None);
+        }
+    }
+    let outermost = MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.is_some() {
+            return false;
+        }
+        *m = Some(Memo::default());
+        true
+    });
+    // Not `then_some(Off)`: that builds the guard, and drops it (turning
+    // the memo off) in a nested call too.
+    let _off = if outermost { Some(Off) } else { None };
+    f()
+}
+
+fn text_key(content: &str) -> (usize, usize) {
+    (content.as_ptr() as usize, content.len())
+}
+
+/// `S::scan(content)`, run once per text in a [`memoised`] pass.
+fn scanned<S: Scan>(content: &str) -> Rc<S::Out> {
+    let id = std::any::TypeId::of::<S>();
+    let key = text_key(content);
+    let cached = MEMO.with(|m| {
+        m.borrow().as_ref().map(|memo| {
+            memo.read
+                .get(&key)
+                .or_else(|| memo.other.get(content))
+                .and_then(|scans| scans.0.get(&id).cloned())
+                .and_then(|found| found.downcast::<S::Out>().ok())
+        })
+    });
+    match cached {
+        Some(Some(found)) => found,
+        // The memo's borrow is released while the scan runs: a scan may
+        // use another one (`logical_lines`).
+        Some(None) => {
+            let result = Rc::new(S::scan(content));
+            MEMO.with(|m| {
+                if let Some(memo) = m.borrow_mut().as_mut() {
+                    let scans = match memo.read.get_mut(&key) {
+                        Some(scans) => scans,
+                        None => memo.other.entry(content.into()).or_default(),
+                    };
+                    scans.0.insert(id, result.clone());
+                }
+            });
+            result
+        }
+        None => Rc::new(S::scan(content)),
+    }
+}
+
+/// The file's text, read once per [`memoised`] pass. `None` when it
+/// cannot be read as UTF-8 text.
+pub(crate) fn read_source(path: &Path) -> Option<Rc<str>> {
+    let cached = MEMO.with(|m| {
+        m.borrow()
+            .as_ref()
+            .map(|memo| memo.files.get(path).cloned())
+    });
+    match cached {
+        Some(Some(text)) => text,
+        Some(None) => {
+            let text: Option<Rc<str>> = std::fs::read_to_string(path).ok().map(Rc::from);
+            MEMO.with(|m| {
+                if let Some(memo) = m.borrow_mut().as_mut() {
+                    if let Some(text) = &text {
+                        memo.read.entry(text_key(text)).or_default();
+                    }
+                    memo.files.insert(path.to_path_buf(), text.clone());
+                }
+            });
+            text
+        }
+        None => std::fs::read_to_string(path).ok().map(Rc::from),
+    }
 }
 
 /// A top-level `def` / `async def`. Column 0 only: an indented `def` is a
@@ -162,7 +308,18 @@ impl Continuation {
 /// The file as statements. A triple-quoted block collapses into the
 /// logical line that opened it, so a `def` inside a docstring cannot be
 /// mistaken for a definition here.
-fn logical_lines(content: &str) -> Vec<LogicalLine> {
+fn logical_lines(content: &str) -> Rc<Vec<LogicalLine>> {
+    struct LogicalLines;
+    impl Scan for LogicalLines {
+        type Out = Vec<LogicalLine>;
+        fn scan(content: &str) -> Self::Out {
+            split_logical_lines(content)
+        }
+    }
+    scanned::<LogicalLines>(content)
+}
+
+fn split_logical_lines(content: &str) -> Vec<LogicalLine> {
     let mut out: Vec<LogicalLine> = Vec::new();
     let mut cont = Continuation::default();
     let mut open: Option<LogicalLine> = None;
@@ -336,24 +493,101 @@ fn identifier() -> &'static Regex {
 
 /// Top-level `def` / `async def` names, in source order, deduped.
 pub fn top_level_functions(content: &str) -> Vec<String> {
-    top_level_names(content, def_line())
+    struct Functions;
+    impl Scan for Functions {
+        type Out = Vec<String>;
+        fn scan(content: &str) -> Self::Out {
+            top_level_names(content, def_line())
+        }
+    }
+    scanned::<Functions>(content).to_vec()
+}
+
+/// Whether the file has a column-0 `def name`, as `top_level_functions`
+/// would list it.
+pub fn defines_top_level_function(content: &str, name: &str) -> bool {
+    top_level_defs(content).contains_key(name)
+}
+
+/// Whether the file has a module-level `class name`, as
+/// `top_level_classes` would list it.
+pub fn defines_top_level_class(content: &str, name: &str) -> bool {
+    struct ClassSet;
+    impl Scan for ClassSet {
+        type Out = std::collections::HashSet<String>;
+        fn scan(content: &str) -> Self::Out {
+            scanned::<Classes>(content).iter().cloned().collect()
+        }
+    }
+    scanned::<ClassSet>(content).contains(name)
+}
+
+/// The logical line of `def function` at module level (indent 0), the
+/// first one of that name. An index into `logical_lines(content)`.
+fn top_level_def_statement(content: &str, function: &str) -> Option<usize> {
+    struct DefStatements;
+    impl Scan for DefStatements {
+        type Out = HashMap<String, usize>;
+        fn scan(content: &str) -> Self::Out {
+            let mut found = HashMap::new();
+            for (i, l) in logical_lines(content).iter().enumerate() {
+                if l.indent != 0 {
+                    continue;
+                }
+                if let Some(name) = def_line().captures(&l.text).and_then(|c| c.get(1)) {
+                    found.entry(name.as_str().to_string()).or_insert(i);
+                }
+            }
+            found
+        }
+    }
+    scanned::<DefStatements>(content).get(function).copied()
+}
+
+/// Where each column-0 `def` starts (byte offset of its first line), by
+/// function name, the first one of a name.
+fn top_level_defs(content: &str) -> Rc<HashMap<String, usize>> {
+    struct Defs;
+    impl Scan for Defs {
+        type Out = HashMap<String, usize>;
+        fn scan(content: &str) -> Self::Out {
+            let mut found = HashMap::new();
+            let mut offset = 0;
+            for line in content.split_inclusive('\n') {
+                if let Some(name) = def_line().captures(line).and_then(|c| c.get(1)) {
+                    found.entry(name.as_str().to_string()).or_insert(offset);
+                }
+                offset += line.len();
+            }
+            found
+        }
+    }
+    scanned::<Defs>(content)
 }
 
 /// Module-level classes, in file order, deduped: column 0, and those
 /// under an `if`/`try` no `def` or `class` encloses (a class picked by
 /// platform, a fallback under `except ImportError:`).
 pub fn top_level_classes(content: &str) -> Vec<String> {
-    let lines = logical_lines(content);
-    let mut names: Vec<String> = Vec::new();
-    for i in module_classes(&lines) {
-        let name = class_header()
-            .captures(&lines[i].text)
-            .map(|c| c[1].to_string());
-        if let Some(name) = name.filter(|n| !names.contains(n)) {
-            names.push(name);
+    scanned::<Classes>(content).to_vec()
+}
+
+struct Classes;
+impl Scan for Classes {
+    type Out = Vec<String>;
+    fn scan(content: &str) -> Self::Out {
+        let lines = logical_lines(content);
+        let mut names: Vec<String> = Vec::new();
+        for i in module_classes(&lines) {
+            let name = class_header()
+                .captures(&lines[i].text)
+                .map(|c| c[1].to_string());
+            if let Some(name) = name.filter(|n| !names.contains(n)) {
+                names.push(name);
+            }
         }
+        names
     }
-    names
 }
 
 /// The logical lines that open a module-level class, in file order.
@@ -454,7 +688,7 @@ pub fn binds_top_level(content: &str, name: &str) -> bool {
     // one. Its body is a namespace of its own: a method is not importable
     // as `module:name`.
     let mut namespace: Option<usize> = None;
-    for line in logical_lines(content) {
+    for line in logical_lines(content).iter() {
         if namespace.is_some_and(|indent| line.indent <= indent) {
             namespace = None;
         }
@@ -517,12 +751,7 @@ pub fn recorded_measurement_names(content: &str, function: &str) -> Option<Vec<S
     let attr = re(&ATTR, r"^\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)");
 
     let lines = logical_lines(content);
-    let start = lines.iter().position(|l| {
-        l.indent == 0
-            && def_line()
-                .captures(&l.text)
-                .is_some_and(|c| &c[1] == function)
-    })?;
+    let start = top_level_def_statement(content, function)?;
     let mut names: Vec<String> = Vec::new();
     for line in &function_body(&lines, start) {
         let text = line.text.as_str();
@@ -567,11 +796,7 @@ pub struct FunctionParam {
 /// `function_params_with_defaults`, keeping which parameter is `*args` or
 /// `**kwargs`: what a phase's `with:` is checked against.
 pub fn function_signature(content: &str, function: &str) -> Option<Vec<FunctionParam>> {
-    let lines: Vec<&str> = content.lines().collect();
-    let def_idx = lines.iter().position(|l| {
-        !l.starts_with(|c: char| c.is_whitespace())
-            && def_line().captures(l).is_some_and(|c| &c[1] == function)
-    })?;
+    let def_at = *top_level_defs(content).get(function)?;
 
     // Accumulate the text between the signature's outer parens.
     let mut sig = String::new();
@@ -579,7 +804,7 @@ pub fn function_signature(content: &str, function: &str) -> Option<Vec<FunctionP
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut started = false;
-    'outer: for line in lines.iter().skip(def_idx) {
+    'outer: for line in content[def_at..].lines() {
         for ch in line.chars() {
             if let Some(q) = quote {
                 sig.push(ch);
@@ -715,12 +940,7 @@ pub fn ui_set_keys(content: &str, function: &str) -> Option<Vec<String>> {
     let ui_word = re(&UI_WORD, r"\bui\b");
 
     let lines = logical_lines(content);
-    let start = lines.iter().position(|l| {
-        l.indent == 0
-            && def_line()
-                .captures(&l.text)
-                .is_some_and(|c| &c[1] == function)
-    })?;
+    let start = top_level_def_statement(content, function)?;
     let mut keys: Vec<String> = Vec::new();
     for line in &function_body(&lines, start) {
         let text = line.text.as_str();
@@ -777,12 +997,7 @@ pub fn hands_off_ui(content: &str, function: &str) -> bool {
         }
     };
     let lines = logical_lines(content);
-    let start = lines.iter().position(|l| {
-        l.indent == 0
-            && def_line()
-                .captures(&l.text)
-                .is_some_and(|c| &c[1] == function)
-    });
+    let start = top_level_def_statement(content, function);
     match start {
         Some(start) => function_body(&lines, start).iter().any(line_hands_off),
         None => lines.iter().any(line_hands_off),
@@ -879,7 +1094,7 @@ pub fn from_imports(content: &str) -> Vec<(usize, String, Vec<String>)> {
         r"^from\s+(\.*)([A-Za-z0-9_.]*)\s+import\s+\(?([^*()]+?)\)?$",
     );
     logical_lines(content)
-        .into_iter()
+        .iter()
         .filter(|line| line.indent == 0)
         .filter_map(|line| {
             let c = from.captures(&line.text)?;
@@ -907,7 +1122,8 @@ pub fn imported_modules(content: &str) -> Vec<(usize, String)> {
     );
     let import = re(&IMPORT, r"^import\s+(.+)$");
     let mut out = Vec::new();
-    let statements = logical_lines(content).into_iter().flat_map(|line| {
+    let lines = logical_lines(content);
+    let statements = lines.iter().flat_map(|line| {
         // `import os; import helpers` is two statements.
         line.text
             .split(';')
@@ -1143,21 +1359,14 @@ fn is_keyword(arg: &str) -> bool {
 /// `lambda` parameter).
 pub fn calls_through(content: &str, function: &str, name: &str) -> Option<Vec<MethodCall>> {
     let n = regex::escape(name);
-    let call = Regex::new(&format!(
+    let call = dynamic(format!(
         r"(^|[^A-Za-z0-9_.]){n}\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\("
-    ))
-    .ok()?;
-    let rebind = Regex::new(&format!(
+    ))?;
+    let rebind = dynamic(format!(
         r"(^|[^A-Za-z0-9_.]){n}\s*(=[^=]|:=|\bas\b)|\bfor\s+{n}\b|\bas\s+{n}\b|\bdef\s+\w+\s*\([^)]*\b{n}\b|\blambda\b[^:]*\b{n}\b|\bglobal\b[^\n]*\b{n}\b|\bnonlocal\b[^\n]*\b{n}\b"
-    ))
-    .ok()?;
+    ))?;
     let lines = logical_lines(content);
-    let start = lines.iter().position(|l| {
-        l.indent == 0
-            && def_line()
-                .captures(&l.text)
-                .is_some_and(|c| &c[1] == function)
-    })?;
+    let start = top_level_def_statement(content, function)?;
     let mut out = Vec::new();
     for line in &function_body(&lines, start) {
         let text = blank_strings(&line.text);
@@ -1376,11 +1585,10 @@ pub fn method_signature(content: &str, class_name: &str, method: &str) -> Option
     let view = class_view(content, class_name)?;
     let lines: Vec<&str> = view.lines().collect();
     let class_idx = class_index(&lines, class_name)?;
-    let def_re = Regex::new(&format!(
+    let def_re = dynamic(format!(
         r"^\s+(?:async\s+)?def\s+{}\s*\(",
         regex::escape(method)
-    ))
-    .ok()?;
+    ))?;
     let (mut params, kwargs, mut positional) =
         parse_signature_full(&lines, member_def_index(&lines, class_idx, &def_re)?);
     if params.first().is_some_and(|p| p.name == "cls") {
@@ -1797,6 +2005,86 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pass_splits_a_text_once_and_forgets_it_after() {
+        let text = "def a():\n    pass\n";
+        let (first, second) = memoised(|| (logical_lines(text), logical_lines(text)));
+        assert!(Rc::ptr_eq(&first, &second), "split twice within one pass");
+        assert!(
+            !Rc::ptr_eq(&first, &logical_lines(text)),
+            "memo outlived its pass"
+        );
+    }
+
+    #[test]
+    fn a_pass_reads_a_file_once_and_rereads_it_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("steps.py");
+        std::fs::write(&file, "old").unwrap();
+        let during = memoised(|| {
+            let first = read_source(&file);
+            std::fs::write(&file, "new").unwrap();
+            // Nested, as a helper of the check would be: same pass.
+            let again = memoised(|| read_source(&file));
+            (first, again)
+        });
+        assert_eq!(during.0.as_deref(), Some("old"));
+        assert_eq!(during.1.as_deref(), Some("old"));
+        assert_eq!(read_source(&file).as_deref(), Some("new"));
+        assert_eq!(read_source(&dir.path().join("missing.py")), None);
+    }
+
+    #[test]
+    fn a_panic_inside_a_pass_turns_the_memo_off() {
+        let text = "def a():\n    pass\n";
+        let _ = std::panic::catch_unwind(|| {
+            memoised(|| {
+                logical_lines(text);
+                panic!("inside the pass");
+            })
+        });
+        let (first, second) = (logical_lines(text), logical_lines(text));
+        assert!(!Rc::ptr_eq(&first, &second), "memo still on after a panic");
+    }
+
+    /// The indexed lookups answer as the line scans they replaced did,
+    /// inside a pass and outside one: the first of two `def`s of a name,
+    /// CRLF line endings, a multibyte line before the `def` (the index is a
+    /// byte offset), a method of the same name that is not module level.
+    #[test]
+    fn indexed_lookups_match_the_first_module_level_def() {
+        let text = "# Température °C\r\nclass K:\r\n    def run(self, z):\r\n        pass\r\n\r\ndef run(a, b=1):\r\n    measurements.first = a\r\n\r\ndef run(c):\r\n    measurements.second = c\r\n";
+        fn check(text: &str) {
+            let names = |s: Option<Vec<FunctionParam>>| {
+                s.unwrap().into_iter().map(|p| p.name).collect::<Vec<_>>()
+            };
+            assert_eq!(names(function_signature(text, "run")), ["a", "b"]);
+            assert_eq!(
+                recorded_measurement_names(text, "run"),
+                Some(vec!["first".to_string()])
+            );
+            assert!(defines_top_level_function(text, "run"));
+            assert!(!defines_top_level_function(text, "z"));
+            assert!(defines_top_level_class(text, "K"));
+            assert!(!defines_top_level_class(text, "run"));
+            assert_eq!(top_level_functions(text), ["run"]);
+            assert!(function_signature(text, "missing").is_none());
+        }
+        check(text);
+        memoised(|| {
+            check(text);
+            check(text);
+        });
+    }
+
+    #[test]
+    fn a_dynamic_regex_is_compiled_once() {
+        let a = dynamic(r"^\s+def\s+once_only\s*\(".to_string()).unwrap();
+        let b = dynamic(r"^\s+def\s+once_only\s*\(".to_string()).unwrap();
+        assert!(a.is_match("    def once_only(") && b.is_match("    def once_only("));
+        assert!(dynamic("(".to_string()).is_none());
+    }
 
     #[test]
     fn calls_through_keeps_arguments_await_and_text() {
