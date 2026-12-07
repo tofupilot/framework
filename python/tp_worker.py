@@ -724,6 +724,10 @@ class EventQueue:
         with self._lock:
             self._closed = True
 
+    def wake(self) -> None:
+        # None is read as "no event": it only ends a pending get().
+        self._queue.put(None)
+
     def is_closed(self) -> bool:
         with self._lock:
             return self._closed
@@ -3617,7 +3621,15 @@ def execute_job_streaming(
         for plug_instance in plugs_dict.values():
             plug_instance.deadline = deadline
 
-        thread = threading.Thread(target=run_phase, daemon=False)
+        def run_phase_then_wake():
+            try:
+                run_phase()
+            finally:
+                # Wakes the event wait below at once: without it, the end
+                # of a phase that emits nothing is seen up to 0.1 s late.
+                event_queue.wake()
+
+        thread = threading.Thread(target=run_phase_then_wake, daemon=False)
         thread.start()
         while thread.is_alive():
             if timeout_seconds and (time.monotonic() - start_time) > timeout_seconds:
