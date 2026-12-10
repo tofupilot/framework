@@ -167,6 +167,30 @@ pub fn procedure_name_from_str(content: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Whether the procedure declares a `start:`, `stop:` or `end:` block,
+/// read tolerantly like `procedure_name_from_str`. A one-shot run uses it
+/// to hold their plugs for the run (a station holds them for every run
+/// already); a malformed block is the loader's to report.
+pub fn declares_run_hooks(content: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct JustHooks {
+        #[serde(default)]
+        start: Option<serde_json::Value>,
+        #[serde(default)]
+        stop: Option<serde_json::Value>,
+        #[serde(default)]
+        end: Option<serde_json::Value>,
+    }
+    super::yaml::from_str::<JustHooks>(content)
+        .ok()
+        .is_some_and(|p| {
+            [p.start, p.stop, p.end]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.is_null())
+        })
+}
+
 /// `procedure_name_from_str` over a file. Sync (small files, called
 /// from startup paths); async callers read the file themselves and use
 /// the `_from_str` form.
@@ -687,9 +711,37 @@ fn inspect_parsed(
         errors.extend(validation_errors(&e));
     }
 
-    if let Some(unit) = &procedure_def.unit {
-        if let Err(e) = unit.validate_auto_identify() {
+    if let Some(start) = &procedure_def.start {
+        errors.extend(
+            validate_start(start, &procedure_def.plugs)
+                .into_iter()
+                .map(LoadError::rule),
+        );
+    }
+    if let Some(stop) = &procedure_def.stop {
+        errors.extend(
+            validate_stop(stop, &procedure_def.plugs)
+                .into_iter()
+                .map(LoadError::rule),
+        );
+    }
+    if let Some(end) = &procedure_def.end {
+        if let Err(e) = station_plug_method("end.signal", &end.signal, &procedure_def.plugs) {
             errors.push(LoadError::rule(e));
+        }
+    }
+
+    if let Some(unit) = &procedure_def.unit {
+        // With a start trigger the unit's values may come from it, so the
+        // defaults `auto_identify` needs are checked when it fires.
+        if procedure_def
+            .start
+            .as_ref()
+            .is_none_or(|s| s.trigger.is_none())
+        {
+            if let Err(e) = unit.validate_auto_identify() {
+                errors.push(LoadError::rule(e));
+            }
         }
 
         if let Err(e) = unit.validate_affixes() {
@@ -1151,6 +1203,109 @@ fn find_dependency_cycle(
     None
 }
 
+/// A hook (`start.trigger`, `end.signal`, ...) names a method of a declared
+/// `scope: station` plug: the station holds that plug between runs, so it
+/// keeps its state (a latched press, an open socket) while no run exists.
+fn station_plug_method(
+    field: &str,
+    reference: &str,
+    plugs: &[crate::procedure::schema::PlugDefinition],
+) -> Result<(), String> {
+    let Some((key, _)) = crate::procedure::schema::plug_and_method(reference) else {
+        return Err(format!(
+            "{field}: `{}` is not PLUG.METHOD, e.g. start_button.pressed",
+            reference.trim()
+        ));
+    };
+    let Some(plug) = plugs.iter().find(|p| p.key == key) else {
+        return Err(format!(
+            "{field}: no plug `{key}` in plugs:; declare it with scope: station"
+        ));
+    };
+    if !plug.scope_is_station() {
+        return Err(format!(
+            "{field}: plug `{key}` needs scope: station, so the station holds it between runs"
+        ));
+    }
+    Ok(())
+}
+
+fn message_fits(field: &str, message: Option<&String>) -> Result<(), String> {
+    match message {
+        Some(m) if m.chars().count() > 200 => Err(format!("{field}: 200 characters at most")),
+        _ => Ok(()),
+    }
+}
+
+/// The rules of a `start:` block, every failure reported.
+pub(crate) fn validate_start(
+    start: &crate::procedure::schema::StartConfig,
+    plugs: &[crate::procedure::schema::PlugDefinition],
+) -> Vec<String> {
+    use crate::procedure::schema::StartBy;
+    let mut errors = Vec::new();
+    let mut check = |r: Result<(), String>| {
+        if let Err(e) = r {
+            errors.push(e);
+        }
+    };
+    if let Some(trigger) = &start.trigger {
+        check(station_plug_method("start.trigger", trigger, plugs));
+    }
+    if let Some(signal) = &start.signal {
+        check(station_plug_method("start.signal", signal, plugs));
+    }
+    check(message_fits("start.message", start.message.as_ref()));
+    for (i, requirement) in start.requires.iter().flatten().enumerate() {
+        check(station_plug_method(
+            &format!("start.requires[{i}].check"),
+            &requirement.check,
+            plugs,
+        ));
+        check(message_fits(
+            &format!("start.requires[{i}].message"),
+            requirement.message.as_ref(),
+        ));
+    }
+    if let Some(by) = &start.by {
+        if by.is_empty() {
+            check(Err(
+                "start.by: name who may start the run: trigger, operator or both".to_string(),
+            ));
+        }
+        if by.iter().enumerate().any(|(i, b)| by[..i].contains(b)) {
+            check(Err("start.by: each value once".to_string()));
+        }
+        if by.contains(&StartBy::Trigger) && start.trigger.is_none() {
+            check(Err(
+                "start.by: trigger needs start.trigger, the plug method that starts the run"
+                    .to_string(),
+            ));
+        }
+        if !by.is_empty() && !by.contains(&StartBy::Trigger) && start.trigger.is_some() {
+            check(Err(
+                "start.by: start.trigger is set, so list trigger in by (or remove start.trigger)"
+                    .to_string(),
+            ));
+        }
+    }
+    errors
+}
+
+/// The rules of a `stop:` block.
+pub(crate) fn validate_stop(
+    stop: &crate::procedure::schema::StopConfig,
+    plugs: &[crate::procedure::schema::PlugDefinition],
+) -> Vec<String> {
+    [
+        station_plug_method("stop.trigger", &stop.trigger, plugs),
+        message_fits("stop.message", stop.message.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(Result::err)
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1238,6 +1393,196 @@ plugs:
         // over files the operator is in the middle of editing.
         assert_eq!(procedure_name_from_str("name: [unclosed\n"), None);
         assert_eq!(procedure_name_from_str(""), None);
+    }
+
+    fn trigger_procedure(start: &str, scope: &str, unit: &str) -> String {
+        format!(
+            r#"
+name: Triggered
+plugs:
+  - name: Start Button
+    key: start_button
+    scope: {scope}
+    python: plugs.button:Button
+{start}
+{unit}
+main:
+  - key: p1
+    name: P1
+    python: phases.p1:run
+"#
+        )
+    }
+
+    /// A trigger on a held station plug loads, with its message.
+    #[test]
+    fn start_trigger_on_a_station_plug_loads() {
+        let def = load_from_str(&trigger_procedure(
+            "start:\n  trigger: start_button.pressed\n  message: Press the green button",
+            "station",
+            "",
+        ))
+        .unwrap();
+        let start = def.start.unwrap();
+        assert_eq!(start.plug_and_method(), Some(("start_button", "pressed")));
+        assert_eq!(start.message.as_deref(), Some("Press the green button"));
+    }
+
+    /// The trigger's state must outlive a run: a plug of any other scope
+    /// is refused, an unknown plug and a malformed reference too.
+    #[test]
+    fn start_trigger_needs_a_declared_station_plug() {
+        let err = load_from_str(&trigger_procedure(
+            "start:\n  trigger: start_button.pressed",
+            "execution",
+            "",
+        ))
+        .unwrap_err();
+        assert!(err.contains("needs scope: station"), "{err}");
+
+        let err = load_from_str(&trigger_procedure(
+            "start:\n  trigger: door.closed",
+            "station",
+            "",
+        ))
+        .unwrap_err();
+        assert!(err.contains("no plug `door`"), "{err}");
+
+        for bad in [
+            "pressed",
+            "start_button.",
+            "start-button.pressed",
+            ".pressed",
+        ] {
+            let err = load_from_str(&trigger_procedure(
+                &format!("start:\n  trigger: \"{bad}\""),
+                "station",
+                "",
+            ))
+            .unwrap_err();
+            assert!(err.contains("is not PLUG.METHOD"), "{bad}: {err}");
+        }
+    }
+
+    /// With a trigger, `auto_identify` may leave the defaults to it: they
+    /// are checked when it fires. Without one the rule stands.
+    #[test]
+    fn auto_identify_defaults_may_come_from_the_trigger() {
+        let unit = "unit:\n  auto_identify: true\n  serial_number: {}\n  part_number:\n    default_value: PCB-1";
+        load_from_str(&trigger_procedure(
+            "start:\n  trigger: start_button.scanned",
+            "station",
+            unit,
+        ))
+        .unwrap();
+        let err = load_from_str(&trigger_procedure("", "station", unit)).unwrap_err();
+        assert!(
+            err.contains("needs `unit.serial_number.default_value`"),
+            "{err}"
+        );
+    }
+
+    /// `by` names who may give the start; it must agree with `trigger`.
+    #[test]
+    fn start_by_agrees_with_the_trigger() {
+        use crate::procedure::schema::StartBy;
+        let def = load_from_str(&trigger_procedure(
+            "start:\n  trigger: start_button.pressed\n  by: [trigger, operator]",
+            "station",
+            "",
+        ))
+        .unwrap();
+        let start = def.start.unwrap();
+        assert_eq!(start.by(), vec![StartBy::Trigger, StartBy::Operator]);
+        assert!(start.operator_may_start());
+
+        // Defaults: the trigger alone with one, the operator without.
+        let def = load_from_str(&trigger_procedure(
+            "start:\n  trigger: start_button.pressed",
+            "station",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(def.start.unwrap().by(), vec![StartBy::Trigger]);
+        let def = load_from_str(&trigger_procedure(
+            "start:\n  message: Press Start\n  requires:\n    - check: start_button.ready",
+            "station",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(def.start.unwrap().by(), vec![StartBy::Operator]);
+
+        for (block, expected) in [
+            (
+                "start:\n  trigger: start_button.pressed\n  by: []",
+                "name who may start",
+            ),
+            (
+                "start:\n  trigger: start_button.pressed\n  by: [trigger, trigger]",
+                "each value once",
+            ),
+            ("start:\n  by: [trigger]", "needs start.trigger"),
+            (
+                "start:\n  trigger: start_button.pressed\n  by: [operator]",
+                "list trigger in by",
+            ),
+            (
+                "start:\n  trigger: start_button.pressed\n  by: [api]",
+                "unknown value `api`",
+            ),
+        ] {
+            let err = load_from_str(&trigger_procedure(block, "station", "")).unwrap_err();
+            assert!(err.contains(expected), "{block}: {err}");
+        }
+    }
+
+    /// Every hook is a method of a held station plug.
+    #[test]
+    fn hooks_need_a_declared_station_plug() {
+        load_from_str(&trigger_procedure(
+            "start:\n  trigger: start_button.pressed\n  signal: start_button.set_ready\n  requires:\n    - check: start_button.mounted\n      message: Mount the fixture\nstop:\n  trigger: start_button.lid_opened\n  message: Lid opened\nend:\n  signal: start_button.send_result",
+            "station",
+            "",
+        ))
+        .unwrap();
+        for (block, expected) in [
+            (
+                "end:\n  signal: mes.send_result",
+                "end.signal: no plug `mes`",
+            ),
+            (
+                "stop:\n  trigger: opened",
+                "stop.trigger: `opened` is not PLUG.METHOD",
+            ),
+            (
+                "start:\n  trigger: start_button.pressed\n  signal: lamp.on",
+                "start.signal: no plug `lamp`",
+            ),
+            (
+                "start:\n  trigger: start_button.pressed\n  requires:\n    - check: card.mounted",
+                "start.requires[0].check: no plug `card`",
+            ),
+        ] {
+            let err = load_from_str(&trigger_procedure(block, "station", "")).unwrap_err();
+            assert!(err.contains(expected), "{block}: {err}");
+        }
+        let err = load_from_str(&trigger_procedure(
+            "end:\n  signal: start_button.send_result",
+            "execution",
+            "",
+        ))
+        .unwrap_err();
+        assert!(
+            err.contains("end.signal: plug `start_button` needs scope: station"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn hook_blocks_are_seen_before_loading() {
+        assert!(declares_run_hooks("name: P\nend:\n  signal: a.b\n"));
+        assert!(declares_run_hooks("name: P\nstop:\n  trigger: a.b\n"));
+        assert!(!declares_run_hooks("name: P\n"));
     }
 
     #[test]

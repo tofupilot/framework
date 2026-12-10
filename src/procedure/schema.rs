@@ -1312,6 +1312,23 @@ pub struct ProcedureYaml {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<ProcedureUiConfig>,
 
+    /// How a run starts. Without it the operator starts each run (Run button,
+    /// identification form). With start.trigger the station waits on a plug
+    /// method before each run and starts the run when it fires, then waits
+    /// again after the run: a button, a door switch, a scanner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<StartConfig>,
+
+    /// Stops a run in progress on a fixture signal (a lid opened):
+    /// `stop: { trigger: lid.opened }`. Same effect as the operator's Stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<StopConfig>,
+
+    /// What the station tells the outside once a run has its verdict:
+    /// `end: { signal: mes.send_result }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<EndConfig>,
+
     /// Settings set outside the repository, per station or environment (a
     /// MES URL), by KEY (A-Z, 0-9, _; not TOFUPILOT_*). Read as {config.KEY}
     /// in with:, env: and unit defaults, config.KEY in a phase.
@@ -1405,6 +1422,18 @@ pub struct ProcedureDefinition {
     /// The run-level operator screen (`ui.panel` at the root).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<ProcedureUiConfig>,
+
+    /// The run's start trigger (`start:` at the root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<StartConfig>,
+
+    /// The run's stop trigger (`stop:` at the root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<StopConfig>,
+
+    /// The run's end signal (`end:` at the root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<EndConfig>,
 
     /// The procedure's own `config:` declarations. The sequence files' are
     /// on their instances; `declared_values` merges both.
@@ -1501,6 +1530,9 @@ impl TryFrom<ProcedureYaml> for ProcedureDefinition {
             unit: raw.unit,
             operated_by: raw.operated_by,
             ui: raw.ui,
+            start: raw.start,
+            stop: raw.stop,
+            end: raw.end,
             config: raw.config,
             secrets: raw.secrets,
             env: raw.env,
@@ -1737,6 +1769,9 @@ impl ProcedureDefinition {
             unit: self.unit.clone(),
             operated_by: self.operated_by.clone(),
             ui: self.ui.clone(),
+            start: self.start.clone(),
+            stop: self.stop.clone(),
+            end: self.end.clone(),
             config: self.config.clone(),
             secrets: self.secrets.clone(),
             env: self.env.clone(),
@@ -6343,6 +6378,185 @@ impl<'de> Deserialize<'de> for MeasurementSpec {
     {
         let yaml = JudgeableMeasurement::deserialize(deserializer)?.0;
         Ok(yaml.into())
+    }
+}
+
+/// The procedure's root `start:`: what a run waits for before it starts.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StartConfig {
+    /// PLUG.METHOD of a scope: station plug, e.g. start_button.pressed. Called
+    /// with no argument about ten times a second while the station waits;
+    /// return within 2 seconds. A falsy return (None, False, "", {}) keeps
+    /// waiting. True starts the run; a string starts it with that
+    /// serial_number; a dict starts it with its serial_number, part_number,
+    /// revision_number and batch_number, which replace the unit fields'
+    /// default_value, and its metadata (a dict of text, numbers and booleans,
+    /// saved as unit metadata and read by the phases as unit.metadata).
+    /// Multi-slot: {"slots": {"left": {...}, "right": None}}, None leaves
+    /// that slot out of the run. {"done": True, "message": "Lot finished"}
+    /// stops the station waiting without an error. Return True once per
+    /// start (a press, a lid closing, a part arriving), not while a state
+    /// lasts. A start given while a start.requires check fails is ignored:
+    /// give it again. A raised exception is retried three times, then stops
+    /// the station waiting and shows the error. A process signal, not a
+    /// safety function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+
+    /// Shown to the operator while the station waits, e.g. "Close the lid to
+    /// start". Defaults to "Waiting for the start trigger".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+
+    /// Who may start the run while the station waits: trigger (the plug
+    /// method) and operator (a Start button on the station's own screen,
+    /// never from the dashboard). Defaults to [trigger] with a trigger,
+    /// [operator] without. A run the operator starts gets no unit data from
+    /// the trigger: the unit fields' default_value or the identification form
+    /// give it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Vec<StartBy>>,
+
+    /// PLUG.METHOD of a scope: station plug, called with True when the
+    /// station can take a start and False when it no longer can: the wait
+    /// ended (started, stopped, failed) or a start.requires check fails. A
+    /// "ready" lamp, a bit to the PLC. Return within 2 seconds. Its failure
+    /// is logged and changes nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+
+    /// Bench checks that must hold before a run may start: a probe card
+    /// mounted, a calibration still valid. Checked about once a second while
+    /// the station waits and again when the start is given; while one fails
+    /// the operator sees its message and no run starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<Vec<StartRequirement>>,
+}
+
+/// One entry of `start.by`.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum StartBy {
+    Trigger,
+    Operator,
+}
+
+impl StartBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StartBy::Trigger => "trigger",
+            StartBy::Operator => "operator",
+        }
+    }
+}
+
+/// One entry of `start.requires`.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StartRequirement {
+    /// PLUG.METHOD of a scope: station plug, called with no argument. True
+    /// passes; False, None or a string (shown as the reason) fails.
+    pub check: String,
+
+    /// Shown to the operator while the check fails, e.g. "Mount probe card
+    /// PC-12". A string the check returns replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// The procedure's root `stop:`: a fixture signal that stops a run.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StopConfig {
+    /// PLUG.METHOD of a scope: station plug, e.g. lid.opened. Called with no
+    /// argument about ten times a second during the run. A truthy return
+    /// stops the run like the operator's Stop: the phases under way are cut,
+    /// teardown runs, the run is ABORTED. Must return at once: a call that
+    /// raises or does not return within 2 seconds is logged and skipped. Not
+    /// called while the unit is identified nor during teardown. A process signal, not a safety
+    /// function: interlocks and emergency stops stay in hardware.
+    pub trigger: String,
+
+    /// The reason recorded on the stopped run after the trigger's name, e.g.
+    /// "Lid opened during the test".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// The procedure's root `end:`: what the station reports when a run ends.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct EndConfig {
+    /// PLUG.METHOD of a scope: station plug, e.g. mes.send_result. Called
+    /// once with one dict when the run has its final verdict, after the
+    /// teardown and before the station waits for the next unit: status (PASS, FAIL, ERROR, ABORTED),
+    /// serial_number, part_number, revision_number, batch_number, metadata,
+    /// and slots ({"left": {status, serial_number, ...}}) on a
+    /// multi-slot run. Must return within 5 seconds. Its failure is shown and
+    /// logged and never changes the verdict. A run that ends before its first
+    /// phase reports too (ERROR without a unit, ABORTED when stopped on the
+    /// form). Not called when the process is
+    /// killed: the receiver should treat a missing answer as a failure.
+    pub signal: String,
+}
+
+/// The plug key and method of a `PLUG.METHOD` reference, split on its last
+/// dot. `None` when it is not of that form.
+pub fn plug_and_method(reference: &str) -> Option<(&str, &str)> {
+    let (plug, method) = reference.trim().rsplit_once('.')?;
+    let ident = |s: &str| {
+        let mut chars = s.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    (ident(plug) && ident(method)).then_some((plug, method))
+}
+
+impl StartConfig {
+    /// The plug key and method of `trigger`.
+    pub fn plug_and_method(&self) -> Option<(&str, &str)> {
+        plug_and_method(self.trigger.as_deref()?)
+    }
+
+    /// `by`, with its default: the trigger when there is one, the operator
+    /// otherwise.
+    pub fn by(&self) -> Vec<StartBy> {
+        match &self.by {
+            Some(by) => by.clone(),
+            None if self.trigger.is_some() => vec![StartBy::Trigger],
+            None => vec![StartBy::Operator],
+        }
+    }
+
+    pub fn operator_may_start(&self) -> bool {
+        self.by().contains(&StartBy::Operator)
+    }
+
+    /// Every plug key the block references, for the station to hold.
+    pub fn plug_keys(&self) -> Vec<&str> {
+        let mut keys: Vec<&str> = Vec::new();
+        let refs = self
+            .trigger
+            .iter()
+            .chain(self.signal.iter())
+            .map(String::as_str)
+            .chain(self.requires.iter().flatten().map(|r| r.check.as_str()));
+        for r in refs {
+            if let Some((key, _)) = plug_and_method(r) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys
     }
 }
 

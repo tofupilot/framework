@@ -367,6 +367,49 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// Borrow one `scope: station` plug before any phase is scheduled: the
+    /// start trigger polls it while the run waits. Plug status events go
+    /// to `event_sink`, a sink of the caller's choosing (the run is not
+    /// announced yet). The first phase borrows every station plug again,
+    /// this one included (a health probe, then the same instance), which
+    /// registers it with the run and routes its log lines to the run.
+    pub async fn acquire_station_plug_early(
+        &self,
+        plug_key: &str,
+        event_sink: &std::sync::Arc<dyn crate::EventSink>,
+    ) -> Result<u16, String> {
+        let Some(host) = &self.station_plug_host else {
+            return Err(format!(
+                "plug {plug_key}: no station plug host; it cannot be held outside a run"
+            ));
+        };
+        let plug = self
+            .procedure_definition
+            .plugs
+            .iter()
+            .find(|p| p.key == plug_key && p.scope_is_station())
+            .ok_or_else(|| format!("no scope: station plug {plug_key}"))?;
+        let config_json = self
+            .plug_config_json(plug, None)
+            .map_err(|e| format!("Cannot build config for plug {}: {}", plug.key, e))?;
+        host.acquire(
+            &self.procedure_dir,
+            &self.python_path,
+            &self.procedure_env,
+            &plug.key,
+            &plug.name,
+            config_json,
+            event_sink,
+        )
+        .await
+    }
+
+    /// The run's event sink, secrets masked: what the engine itself emits
+    /// to.
+    pub fn masked_event_sink(&self) -> std::sync::Arc<dyn crate::EventSink> {
+        self.event_sink.clone()
+    }
+
     /// One plug's spawn config with its `with:` and `env:` expanded for
     /// `slot_id` (`None` for an execution or station plug).
     pub(super) fn plug_config_json(

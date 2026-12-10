@@ -88,9 +88,13 @@ fn resolve_class_body(raw: &str) -> Option<String> {
         return None;
     }
     let body = raw.replace(r"\d", "0-9").replace(r"\w", "a-zA-Z0-9_");
-    let leftover_escape = body
-        .char_indices()
-        .any(|(i, c)| c == '\\' && body[i + 1..].chars().next().is_some_and(|n| n.is_ascii_alphabetic()));
+    let leftover_escape = body.char_indices().any(|(i, c)| {
+        c == '\\'
+            && body[i + 1..]
+                .chars()
+                .next()
+                .is_some_and(|n| n.is_ascii_alphabetic())
+    });
     if leftover_escape {
         None
     } else {
@@ -133,7 +137,12 @@ fn parse_char_class_pattern(pattern: &str) -> Option<CharClassPattern> {
             (min, max)
         }
     };
-    Some(CharClassPattern { body, allowed, min, max })
+    Some(CharClassPattern {
+        body,
+        allowed,
+        min,
+        max,
+    })
 }
 
 /// "A-Z0-9_.:+-" → "uppercase letters, digits, _ . : + -"
@@ -359,7 +368,7 @@ fn parse_sequence_pattern(pattern: &str) -> Option<Vec<SeqTerm>> {
                     re: class_matcher(r"\w")?,
                 },
                 c if c.is_ascii_alphabetic() => return None, // \s, \D, \b… — recital would lie
-                c => TermKind::Literal(c), // escaped punctuation: \. \- \+ …
+                c => TermKind::Literal(c),                   // escaped punctuation: \. \- \+ …
             }
         } else if ch == '.' {
             i += 1;
@@ -665,10 +674,10 @@ mod tests {
     #[test]
     fn branching_and_lying_recitals_stay_non_derivable() {
         for pattern in [
-            r"^(\d{3}-\d{4}|\d{10})$", // alternation
+            r"^(\d{3}-\d{4}|\d{10})$",         // alternation
             r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$", // group
-            r"^SN\s\d+$",              // \s
-            r"^[^A-Z]\d+$",            // negated class
+            r"^SN\s\d+$",                      // \s
+            r"^[^A-Z]\d+$",                    // negated class
         ] {
             assert_eq!(derive_pattern_error(pattern, "whatever"), None, "{pattern}");
         }

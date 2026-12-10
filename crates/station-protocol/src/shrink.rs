@@ -248,7 +248,12 @@ impl StationEvent {
             Self::RunCrashed { error, .. } => {
                 truncate_in_place(error, allowance);
             }
-            Self::PhaseComplete { error, logs, measurements, .. } => {
+            Self::PhaseComplete {
+                error,
+                logs,
+                measurements,
+                ..
+            } => {
                 if let Some(error) = error.as_mut() {
                     truncate_in_place(error, allowance);
                 }
@@ -610,7 +615,9 @@ mod tests {
     fn text_component(key: &str) -> UiComponent {
         UiComponent {
             key: key.to_string(),
-            value: Some(ComponentValue::String("Acknowledge the capture".to_string())),
+            value: Some(ComponentValue::String(
+                "Acknowledge the capture".to_string(),
+            )),
             ..UiComponent::new(ComponentType::Text)
         }
     }
@@ -665,7 +672,9 @@ mod tests {
     fn a_panel_that_fits_is_kept() {
         let event = with_panel(ui_request(vec![text_component("message")]), 40_000);
         let shrunk = event.shrink_to_fit(MAX_EVENT_BYTES).expect("fits");
-        let StationEvent::UiRequest { panel, .. } = shrunk else { unreachable!() };
+        let StationEvent::UiRequest { panel, .. } = shrunk else {
+            unreachable!()
+        };
         assert!(panel.is_some());
     }
 
@@ -674,8 +683,15 @@ mod tests {
     #[test]
     fn an_oversized_panel_is_dropped_whole() {
         let event = with_panel(ui_request(vec![text_component("message")]), 70_000);
-        let shrunk = event.shrink_to_fit(MAX_EVENT_BYTES).expect("fits without the panel");
-        let StationEvent::UiRequest { panel, components, .. } = shrunk else { unreachable!() };
+        let shrunk = event
+            .shrink_to_fit(MAX_EVENT_BYTES)
+            .expect("fits without the panel");
+        let StationEvent::UiRequest {
+            panel, components, ..
+        } = shrunk
+        else {
+            unreachable!()
+        };
         assert!(panel.is_none());
         assert_eq!(components.unwrap().len(), 1);
     }
@@ -685,7 +701,9 @@ mod tests {
     fn a_bigger_image_goes_before_the_panel() {
         let event = with_panel(ui_request(vec![image_component(70_000)]), 20_000);
         let shrunk = event.shrink_to_fit(MAX_EVENT_BYTES).expect("fits");
-        let StationEvent::UiRequest { panel, .. } = shrunk else { unreachable!() };
+        let StationEvent::UiRequest { panel, .. } = shrunk else {
+            unreachable!()
+        };
         assert!(panel.is_some(), "the panel was not the problem");
     }
 
@@ -704,12 +722,20 @@ mod tests {
     /// dropped whole when it does not, the run itself intact.
     #[test]
     fn the_run_panel_is_kept_or_dropped_whole() {
-        let fits = run_started_with_panel(40_000).shrink_to_fit(MAX_EVENT_BYTES).expect("fits");
-        let StationEvent::RunStarted { panel, .. } = fits else { unreachable!() };
+        let fits = run_started_with_panel(40_000)
+            .shrink_to_fit(MAX_EVENT_BYTES)
+            .expect("fits");
+        let StationEvent::RunStarted { panel, .. } = fits else {
+            unreachable!()
+        };
         assert!(panel.is_some());
 
-        let over = run_started_with_panel(70_000).shrink_to_fit(MAX_EVENT_BYTES).expect("fits without it");
-        let StationEvent::RunStarted { panel, phases, .. } = over else { unreachable!() };
+        let over = run_started_with_panel(70_000)
+            .shrink_to_fit(MAX_EVENT_BYTES)
+            .expect("fits without it");
+        let StationEvent::RunStarted { panel, phases, .. } = over else {
+            unreachable!()
+        };
         assert!(panel.is_none());
         assert_eq!(phases.len(), 1);
     }
@@ -739,7 +765,12 @@ mod tests {
         let shrunk = event.shrink_to_fit(MAX_EVENT_BYTES).expect("degradable");
         assert!(shrunk.wire_size() <= MAX_EVENT_BYTES);
 
-        let StationEvent::UiRequest { components, requires_input, .. } = shrunk else {
+        let StationEvent::UiRequest {
+            components,
+            requires_input,
+            ..
+        } = shrunk
+        else {
             panic!("variant changed");
         };
         let components = components.expect("components kept");
@@ -747,7 +778,10 @@ mod tests {
         // whole point of degrading instead of dropping.
         assert!(requires_input);
         assert_eq!(components.len(), 3);
-        assert!(matches!(components[2].component_type, ComponentType::Switch));
+        assert!(matches!(
+            components[2].component_type,
+            ComponentType::Switch
+        ));
         // The image became an explanatory text component.
         assert!(matches!(components[0].component_type, ComponentType::Text));
         let Some(ComponentValue::String(value)) = &components[0].value else {
@@ -806,7 +840,13 @@ mod tests {
         };
         let shrunk = event.shrink_to_fit(MAX_EVENT_BYTES).expect("degradable");
         assert!(shrunk.wire_size() <= MAX_EVENT_BYTES);
-        let StationEvent::PhaseLog { message, level, file, .. } = shrunk else {
+        let StationEvent::PhaseLog {
+            message,
+            level,
+            file,
+            ..
+        } = shrunk
+        else {
             panic!("variant changed");
         };
         // Context survives; only the body is shortened.
@@ -950,7 +990,9 @@ mod tests {
             name: format!("point_{i}"),
             outcome: "PASS".to_string(),
             measured_value: Some(serde_json::Value::Array(
-                (0..500).map(|j| serde_json::json!(j as f64 * 0.001)).collect(),
+                (0..500)
+                    .map(|j| serde_json::json!(j as f64 * 0.001))
+                    .collect(),
             )),
             units: Some("V".to_string()),
             validators: vec![],
@@ -984,7 +1026,12 @@ mod tests {
 
         let shrunk = event.shrink_to_fit(MAX_EVENT_BYTES).expect("degradable");
         assert!(shrunk.wire_size() <= MAX_EVENT_BYTES);
-        let StationEvent::PhaseComplete { outcome, measurements, .. } = shrunk else {
+        let StationEvent::PhaseComplete {
+            outcome,
+            measurements,
+            ..
+        } = shrunk
+        else {
             panic!("variant changed");
         };
         // The row still renders: outcome, every name, every verdict.
@@ -1148,7 +1195,12 @@ mod tests {
 
         let shrunk = event.shrink_to_fit(MAX_EVENT_BYTES).expect("degradable");
         assert!(shrunk.wire_size() <= MAX_EVENT_BYTES);
-        let StationEvent::UiRequest { components, requires_input, .. } = shrunk else {
+        let StationEvent::UiRequest {
+            components,
+            requires_input,
+            ..
+        } = shrunk
+        else {
             panic!("variant changed");
         };
         assert!(requires_input);
@@ -1231,7 +1283,13 @@ mod tests {
 
         let shrunk = event.shrink_to_fit(MAX_EVENT_BYTES).expect("degradable");
         assert!(shrunk.wire_size() <= MAX_EVENT_BYTES);
-        let StationEvent::PhaseComplete { outcome, error, measurements, .. } = shrunk else {
+        let StationEvent::PhaseComplete {
+            outcome,
+            error,
+            measurements,
+            ..
+        } = shrunk
+        else {
             panic!("variant changed");
         };
         assert_eq!(outcome, "FAIL");

@@ -572,6 +572,8 @@ pub enum StationEvent {
         ///   * `integrity_error` — The deployed procedure is not what was
         ///     installed (a file modified, removed or added on the
         ///     station): the run was refused. `error` names the files.
+        ///   * `trigger_failed`  — The start trigger raised or returned a
+        ///     value that cannot start a run; the station stops waiting.
         error_kind: String,
         /// Matches the `execution_id` from `RunStarted`. Lets consumers
         /// drop crash events that race ahead of a freshly-started run.
@@ -588,6 +590,81 @@ pub enum StationEvent {
         /// value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         missing: Option<Vec<MissingValue>>,
+    },
+    /// The run waits for its start (the procedure's `start:` block) before
+    /// identifying the unit: no run record exists yet, and the wait does
+    /// not count in the run's duration. Sent again when `blocked` changes.
+    /// Followed by `RunTriggered` when the start is given, `RunDisarmed`
+    /// when the wait ends without a start, or `RunCrashed` (`error_kind:
+    /// trigger_failed`) when the trigger failed. A station re-arms after
+    /// each started run.
+    RunArmed {
+        /// The run that starts when the start is given; it stays the same
+        /// through `RunStarted`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_id: Option<String>,
+        procedure_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        procedure_name: Option<String>,
+        /// `PLUG.METHOD` the station polls, as the procedure writes it.
+        /// Absent when only the operator starts the run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<String>,
+        /// What the operator is asked to do (`start.message`), when set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        /// Who may start the run (`start.by`): `trigger`, `operator`. A
+        /// surface shows its Start control only when `operator` is listed
+        /// and it runs on the station itself. Empty from a station older
+        /// than the field: the trigger alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        by: Vec<String>,
+        /// A bench check (`start.requires`) fails: its message. No start
+        /// is taken while it is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocked: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<String>,
+    },
+    /// The start was given: the run identifies its unit and starts. The
+    /// name predates the operator's Start; `by` says who gave it.
+    RunTriggered {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_id: Option<String>,
+        /// `trigger` or `operator`. Absent from a station older than the
+        /// field: the trigger.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<String>,
+    },
+    /// The wait for the start ended without a run: an operator stopped
+    /// the station (`reason: stopped`), the station stopped waiting to
+    /// install an update (`reason: update`) and waits again after it, or
+    /// the trigger said there is nothing more to test (`reason: done`).
+    /// Nothing was tested and nothing is uploaded.
+    RunDisarmed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_id: Option<String>,
+        reason: String,
+        /// What the trigger gave with `done`, e.g. "Lot finished".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<String>,
+    },
+    /// The procedure's `end.signal` was called with the run's final
+    /// verdict, after `RunComplete`. `error` is set when the call failed
+    /// or did not return in time; the verdict stands either way.
+    RunEndSignaled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_id: Option<String>,
+        /// `PLUG.METHOD`, as the procedure writes it.
+        signal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<String>,
     },
     /// Execution progress snapshot
     RunProgress {
@@ -961,7 +1038,11 @@ impl StationEvent {
             | SnapshotStored { .. }
             | IdentifyRequest { .. }
             | IdentifyResolved { .. }
-            | IdentifyTimeout { .. } => EventChannel::Run,
+            | IdentifyTimeout { .. }
+            | RunArmed { .. }
+            | RunTriggered { .. }
+            | RunDisarmed { .. }
+            | RunEndSignaled { .. } => EventChannel::Run,
         }
     }
 }
@@ -1017,6 +1098,16 @@ pub enum StationCommand {
         /// None runs the whole procedure.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         only_phase: Option<String>,
+    },
+    /// Start the run that waits on its start (`RunArmed`), when the
+    /// procedure lets the operator do so (`start.by` lists `operator`).
+    /// Taken only from the station's own surfaces (its screen, its
+    /// terminal): a station ignores one that arrives from the dashboard.
+    /// Ignored when no run waits, when `execution_id` names another run,
+    /// and while a bench check blocks the start.
+    Start {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_id: Option<String>,
     },
     /// Upload a finished Studio run to a dashboard procedure the user
     /// picked. Studio runs execute under a local marker id and never
@@ -3382,6 +3473,10 @@ impl StationEvent {
             | Self::IdentifyRequest { execution_id, .. }
             | Self::IdentifyResolved { execution_id, .. }
             | Self::IdentifyTimeout { execution_id, .. }
+            | Self::RunArmed { execution_id, .. }
+            | Self::RunTriggered { execution_id, .. }
+            | Self::RunDisarmed { execution_id, .. }
+            | Self::RunEndSignaled { execution_id, .. }
             | Self::RunCrashed { execution_id, .. } => execution_id.as_deref(),
             _ => None,
         }

@@ -237,7 +237,10 @@ mod tests {
             pattern: Some("SN-[0-9]+".into()),
             ..text("sn")
         };
-        assert!(validate_response(std::slice::from_ref(&comp), &values(&[("sn", "SN-1234")])).is_empty());
+        assert!(
+            validate_response(std::slice::from_ref(&comp), &values(&[("sn", "SN-1234")]))
+                .is_empty()
+        );
         assert!(!validate_response(&[comp], &values(&[("sn", "SCRAP SN-1234 XX")])).is_empty());
     }
 
@@ -249,7 +252,11 @@ mod tests {
             pattern: Some("^BAT-.*".into()),
             ..text("batch")
         };
-        assert!(validate_response(std::slice::from_ref(&comp), &values(&[("batch", "BAT-2026-01")])).is_empty());
+        assert!(validate_response(
+            std::slice::from_ref(&comp),
+            &values(&[("batch", "BAT-2026-01")])
+        )
+        .is_empty());
         assert!(!validate_response(&[comp], &values(&[("batch", "X-BAT-2026")])).is_empty());
     }
 
@@ -263,7 +270,10 @@ mod tests {
                 pattern: Some(pattern.into()),
                 ..text("sn")
             };
-            assert!(validate_response(std::slice::from_ref(&comp), &values(&[("sn", "AB-1")])).is_empty());
+            assert!(
+                validate_response(std::slice::from_ref(&comp), &values(&[("sn", "AB-1")]))
+                    .is_empty()
+            );
             let errors = validate_response(&[comp], &values(&[("sn", "AB 1")]));
             assert_eq!(errors["sn"], recital, "pattern {pattern}");
         }
@@ -323,10 +333,7 @@ mod tests {
             ..text("code")
         };
         let errors = validate_response(&[comp], &values(&[("code", "ABCDE")]));
-        assert_eq!(
-            errors["code"],
-            "Too long: 5/3 characters"
-        );
+        assert_eq!(errors["code"], "Too long: 5/3 characters");
     }
 
     #[test]
