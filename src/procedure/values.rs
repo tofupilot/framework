@@ -83,9 +83,19 @@ impl ValueType {
                 (Value::Number(n), _) if n.is_i64() || n.is_u64() => Some(value.clone()),
                 (Value::Number(n), _) => n
                     .as_f64()
-                    .filter(|f| f.fract() == 0.0 && f.is_finite())
+                    .filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15)
                     .map(|f| Value::from(f as i64)),
-                (_, Some(t)) => t.parse::<i64>().ok().map(Value::from),
+                // "3.0" is 3, as a YAML default or a JSON number would be.
+                (_, Some(t)) => t
+                    .parse::<i64>()
+                    .ok()
+                    .or_else(|| {
+                        t.parse::<f64>()
+                            .ok()
+                            .filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15)
+                            .map(|f| f as i64)
+                    })
+                    .map(Value::from),
                 _ => None,
             },
             ValueType::Boolean => match (value, text) {
@@ -110,13 +120,20 @@ pub struct ConfigSpecYaml {
     /// string (default), number, integer or boolean.
     #[serde(rename = "type", default, skip_serializing_if = "is_string")]
     pub value_type: ValueType,
-    /// true: no run starts without a value (the station shows "not
-    /// configured"). Default false: a missing value is null.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub required: bool,
-    /// Value when none is set, of the declared type. Not with required.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Value when none is set, of the declared type. Without a default the
+    /// key is required: no run starts until it has a value (the station
+    /// shows "not configured"). null: optional, a missing value reads as
+    /// null.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub default: Option<serde_json::Value>,
+    /// Removed: refused with a hint by the declaration checks.
+    #[serde(default, rename = "required", skip_serializing, deserialize_with = "present")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub removed_required: Option<serde_json::Value>,
     /// Free text, shown where the value is set.
     #[serde(
         default,
@@ -126,8 +143,8 @@ pub struct ConfigSpecYaml {
     pub description: Option<String>,
 }
 
-/// One `secrets:` declaration. A secret has no default: its value never
-/// lives in the repository.
+/// One `secrets:` declaration. A secret's value never lives in the
+/// repository: its only default is null, which makes it optional.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -136,9 +153,20 @@ pub struct SecretSpecYaml {
     /// string (default), number, integer or boolean.
     #[serde(rename = "type", default, skip_serializing_if = "is_string")]
     pub value_type: ValueType,
-    /// true: no run starts without a value. Default false.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub required: bool,
+    /// Only null: the secret is optional, a missing value reads as null.
+    /// Without it the secret is required: no run starts until it has a
+    /// value.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[cfg_attr(feature = "json-schema", schemars(with = "()"))]
+    pub default: Option<serde_json::Value>,
+    /// Removed: refused with a hint by the declaration checks.
+    #[serde(default, rename = "required", skip_serializing, deserialize_with = "present")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub removed_required: Option<serde_json::Value>,
     /// Free text, shown where the secret is set.
     #[serde(
         default,
@@ -150,6 +178,15 @@ pub struct SecretSpecYaml {
 
 fn is_string(t: &ValueType) -> bool {
     *t == ValueType::String
+}
+
+/// Keeps a written `default: null` apart from no `default:` at all: the
+/// first makes a key optional, the second required.
+fn present<'de, D>(d: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 /// The config and secrets one phase of a sequence file reads: the ones its
@@ -194,6 +231,7 @@ impl std::fmt::Display for ValueKey {
 }
 
 /// A declaration as the resolution reads it, config value or secret.
+/// `required` is derived: true when the YAML wrote no `default:`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValueDeclaration {
     pub value_type: ValueType,
@@ -206,8 +244,8 @@ impl From<&ConfigSpecYaml> for ValueDeclaration {
     fn from(spec: &ConfigSpecYaml) -> Self {
         Self {
             value_type: spec.value_type,
-            required: spec.required,
-            default: spec.default.clone(),
+            required: spec.default.is_none(),
+            default: spec.default.clone().filter(|v| !v.is_null()),
             description: spec.description.clone(),
         }
     }
@@ -217,7 +255,7 @@ impl From<&SecretSpecYaml> for ValueDeclaration {
     fn from(spec: &SecretSpecYaml) -> Self {
         Self {
             value_type: spec.value_type,
-            required: spec.required,
+            required: spec.default.is_none(),
             default: None,
             description: spec.description.clone(),
         }
@@ -225,8 +263,8 @@ impl From<&SecretSpecYaml> for ValueDeclaration {
 }
 
 /// Every key the procedure and its sequence files declare, merged: what
-/// the host resolves. A key is required when any declaration requires it;
-/// the procedure's default wins over a sequence file's.
+/// the host resolves. A key is required only when no declaration gives it a
+/// default; the procedure's default wins over a sequence file's.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DeclaredValues {
     pub config: BTreeMap<String, ValueDeclaration>,
@@ -264,20 +302,15 @@ impl DeclaredValues {
                 map.insert(key.to_string(), declaration);
             }
             Some(existing) => {
-                existing.required |= declaration.required;
-                if existing.default.is_none() {
+                // A default the first declaration wrote stands, `null`
+                // included: only a key it left required takes a later one.
+                if existing.required {
                     existing.default = declaration.default;
                 }
+                existing.required &= declaration.required;
                 if existing.description.is_none() {
                     existing.description = declaration.description;
                 }
-            }
-        }
-        if let Some(d) = map.get_mut(key) {
-            // A default makes a required value never missing: the merged
-            // declaration keeps the stricter reading.
-            if d.required {
-                d.default = None;
             }
         }
     }
@@ -376,8 +409,8 @@ pub enum ValueSource {
     Shell,
     /// The procedure's `.env` file.
     Dotenv,
-    /// The station process's environment (deployed runs before server
-    /// delivery).
+    /// The station process's environment. No run reads it any more: kept so
+    /// runs recorded with it still parse.
     Process,
     /// A value set on the station.
     Station,
@@ -482,7 +515,7 @@ impl std::error::Error for ValuesError {}
 
 /// The values a run executes with: the run context, and every declared
 /// config value and secret that has a value, typed, defaults applied. A declared
-/// key without a value (not required, no default) is absent and reads as
+/// key without a value (optional, no default) is absent and reads as
 /// `null`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RunValues {
@@ -592,7 +625,11 @@ impl RunValues {
         let mut values: Vec<String> = self
             .secrets
             .values()
-            .map(|v| super::markers::as_text(&v.value))
+            .flat_map(|v| {
+                // A phase prints a float as Python writes it, not as JSON does.
+                let python = v.value.as_f64().filter(|_| v.value.is_f64()).map(python_float_repr);
+                std::iter::once(super::markers::as_text(&v.value)).chain(python)
+            })
             .filter(|s| s.chars().count() >= MASK_MIN_LEN)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -687,6 +724,22 @@ impl RunValues {
     }
 }
 
+/// `f` as Python's `repr` writes it: the shortest digits that read back,
+/// an exponent of at least two digits below 1e-4 and from 1e16.
+fn python_float_repr(f: f64) -> String {
+    let scientific = format!("{f:e}");
+    let Some((mantissa, exponent)) = scientific.split_once('e') else {
+        return scientific;
+    };
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    if (-4..16).contains(&exponent) {
+        let plain = f.to_string();
+        return if plain.contains('.') { plain } else { format!("{plain}.0") };
+    }
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{:02}", exponent.abs())
+}
+
 /// `text` with every exact occurrence of one of `values` replaced by
 /// `MASK`. `values` as `RunValues::masked_values` returns them.
 pub fn mask_secrets<'a>(text: &'a str, values: &[String]) -> Cow<'a, str> {
@@ -755,8 +808,14 @@ fn mask_json_with(value: &mut serde_json::Value, values: &[String], keys_and_num
             }
         }
         serde_json::Value::Number(n) if keys_and_numbers => {
+            // A number that went through Python comes back as a float:
+            // 12345678.0 is the integer secret 12345678.
             let text = n.to_string();
-            if values.contains(&text) {
+            let whole = n
+                .as_f64()
+                .filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15)
+                .map(|f| (f as i64).to_string());
+            if values.contains(&text) || whole.is_some_and(|w| values.contains(&w)) {
                 *value = serde_json::Value::String(MASK.to_string());
             }
         }
@@ -902,17 +961,69 @@ mod tests {
         assert_eq!(typed, json!({"s3cr3t-key-name": 12345678, "s": "pin ••••"}));
     }
 
+    #[test]
+    fn masking_covers_an_integer_secret_read_back_as_a_float() {
+        let masks = vec!["12345678".to_string()];
+        let mut event = json!({"value": 12345678.0, "near": 12345678.5});
+        mask_json(&mut event, &masks);
+        assert_eq!(event, json!({"value": MASK, "near": 12345678.5}));
+    }
+
+    #[test]
+    fn a_written_default_stands_against_a_later_declaration() {
+        let d = |required: bool, default: Option<serde_json::Value>| ValueDeclaration {
+            value_type: Default::default(),
+            required,
+            default,
+            description: None,
+        };
+        let mut values = DeclaredValues::default();
+        // `default: null` in the procedure, a value in a sequence file.
+        values.merge(ValueKind::Config, "OPT", d(false, None));
+        values.merge(ValueKind::Config, "OPT", d(false, Some(json!("five"))));
+        assert_eq!(values.config["OPT"], d(false, None));
+        // No default in the procedure: the sequence file's applies.
+        values.merge(ValueKind::Config, "REQ", d(true, None));
+        values.merge(ValueKind::Config, "REQ", d(false, Some(json!(3))));
+        assert_eq!(values.config["REQ"], d(false, Some(json!(3))));
+    }
+
+    #[test]
+    fn an_integer_reads_a_whole_decimal_text() {
+        let int = |t: &str| ValueType::Integer.coerce(&json!(t));
+        assert_eq!(int("3.0"), Some(json!(3)));
+        assert_eq!(int(" 30 "), Some(json!(30)));
+        assert_eq!(int("3.5"), None);
+        assert_eq!(int("abc"), None);
+    }
+
+    #[test]
+    fn a_float_reads_as_python_prints_it() {
+        for (f, text) in [
+            (1.5, "1.5"),
+            (3.0, "3.0"),
+            (0.000012345678, "1.2345678e-05"),
+            (0.0001, "0.0001"),
+            (1e16, "1e+16"),
+            (123456789012345.0, "123456789012345.0"),
+            (-2.5e-7, "-2.5e-07"),
+            (6.02e23, "6.02e+23"),
+        ] {
+            assert_eq!(python_float_repr(f), text);
+        }
+    }
+
     const PROCEDURE: &str = "name: Board
 execution:
   slots:
     - key: s1
       name: Nest 1
 config:
-  MES_URL: {required: true}
+  MES_URL: {}
   TIMEOUT: {type: integer, default: 30}
-  DEBUG: {type: boolean}
+  DEBUG: {type: boolean, default: null}
 secrets:
-  TOKEN: {required: true}
+  TOKEN: {}
 unit:
   serial_number:
     default_value: \"SN-{run.slot.key}-{config.TIMEOUT}\"

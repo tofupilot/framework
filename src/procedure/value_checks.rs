@@ -289,13 +289,27 @@ pub(crate) fn check_declarations(
             "secrets.{key}: `{key}` is declared under config: and secrets:; a key is one or the other"
         ));
     }
+    let removed = |namespace: &str, key: &str| {
+        format!(
+            "{namespace}.{key}.required: `required:` was removed: a key without `default:` is required, `default: null` makes it optional"
+        )
+    };
+    for (key, spec) in secrets {
+        if spec.removed_required.is_some() {
+            out.push(removed("secrets", key));
+        }
+        if spec.default.as_ref().is_some_and(|d| !d.is_null()) {
+            out.push(format!(
+                "secrets.{key}.default: a secret's value never lives in the repository; only `default: null` (optional) is allowed"
+            ));
+        }
+    }
     for (key, spec) in config {
-        if let Some(default) = &spec.default {
-            if spec.required {
-                out.push(format!(
-                    "config.{key}: `required: true` and `default:` together: a config value with a default is never missing; keep one"
-                ));
-            } else if !accepts(spec.value_type, default) {
+        if spec.removed_required.is_some() {
+            out.push(removed("config", key));
+        }
+        if let Some(default) = spec.default.as_ref().filter(|d| !d.is_null()) {
+            if !accepts(spec.value_type, default) {
                 out.push(format!(
                     "config.{key}.default: expected {}, got {}",
                     spec.value_type.with_article(),
@@ -314,7 +328,9 @@ fn accepts(value_type: ValueType, value: &serde_json::Value) -> bool {
         ValueType::String => value.is_string(),
         ValueType::Number => value.is_number(),
         ValueType::Integer => {
-            value.is_i64() || value.is_u64() || value.as_f64().is_some_and(|f| f.fract() == 0.0)
+            value.is_i64()
+                || value.is_u64()
+                || value.as_f64().is_some_and(|f| f.fract() == 0.0 && f.abs() < 9.0e15)
         }
         ValueType::Boolean => value.is_boolean(),
     }
@@ -684,11 +700,14 @@ mod tests {
     #[test]
     fn declarations() {
         let config: BTreeMap<String, ConfigSpecYaml> = crate::procedure::yaml::from_str(
-            "lower: {}\nTOFUPILOT_X: {}\nBOTH: {}\nBAD: {type: integer, default: 1.5}\nREQ: {required: true, default: a}\nOK: {type: integer, default: 3}\n",
+            "lower: {}\nTOFUPILOT_X: {}\nBOTH: {}\nBAD: {type: integer, default: 1.5}\nREQ: {required: true}\nOK: {type: integer, default: 3}\nOPT: {type: integer, default: null}\n",
         )
         .unwrap();
         let secrets: BTreeMap<String, SecretSpecYaml> =
-            crate::procedure::yaml::from_str("BOTH: {}\nTOKEN: {required: true}\n").unwrap();
+            crate::procedure::yaml::from_str(
+                "BOTH: {}\nTOKEN: {}\nOLD: {required: false}\nLEAK: {default: abc}\nSOPT: {default: null}\n",
+            )
+            .unwrap();
         let problems = check_declarations(&config, &secrets);
         let has = |s: &str| problems.iter().any(|p| p.contains(s));
         assert!(has("config.lower: invalid key"), "{problems:?}");
@@ -705,10 +724,18 @@ mod tests {
             "{problems:?}"
         );
         assert!(
-            has("config.REQ: `required: true` and `default:` together"),
+            has("config.REQ.required: `required:` was removed"),
             "{problems:?}"
         );
-        assert_eq!(problems.len(), 5, "{problems:?}");
+        assert!(
+            has("secrets.OLD.required: `required:` was removed"),
+            "{problems:?}"
+        );
+        assert!(
+            has("secrets.LEAK.default: a secret's value never lives in the repository"),
+            "{problems:?}"
+        );
+        assert_eq!(problems.len(), 7, "{problems:?}");
     }
 }
 
@@ -736,7 +763,7 @@ mod load_tests {
         let yaml = format!(
             "name: A
 config:
-  MES_URL: {{required: true}}
+  MES_URL: {{}}
   GAIN: {{type: number, default: 1.5}}
 secrets:
   MES_TOKEN: {{}}
@@ -1067,7 +1094,7 @@ setup:
             has(&errors, "secrets.TOFUPILOT_X: `TOFUPILOT_*` is reserved"),
             "{errors:?}"
         );
-        // A secret has no default.
+        // A secret's only default is null.
         let outcome = inspect_procedure_definition(&format!(
             "name: A\nsecrets:\n  T: {{default: x}}\n{MAIN}"
         ));
@@ -1075,7 +1102,7 @@ setup:
             outcome
                 .errors
                 .iter()
-                .any(|e| e.message.contains("unknown field `default`")),
+                .any(|e| e.message.contains("only `default: null` (optional) is allowed")),
             "{:?}",
             outcome.errors
         );

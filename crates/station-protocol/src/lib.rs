@@ -194,6 +194,12 @@ pub enum StationEvent {
         /// out of order. Empty for procedures that declare no plugs.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         plugs: Vec<PlugDefinition>,
+        /// The config values and secrets the run executes with, config
+        /// first, each by key. A secret carries its key, version and
+        /// source, never its value. Empty for a procedure that declares
+        /// none, and from emitters that predate the field.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        values: Vec<RunValue>,
         /// ISO 8601 timestamp at which the engine recorded the start.
         /// Lets UIs anchor their elapsed-time counter on the engine's
         /// clock instead of `Date.now()` at fold time, which drifts
@@ -2772,6 +2778,32 @@ pub struct PlugDefinition {
     pub scope: String,
 }
 
+/// One config value or secret on `RunStarted.values`: what the run
+/// reads as `config.KEY` or `secrets.KEY`, and where it came from.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "specta", derive(specta::Type))]
+pub struct RunValue {
+    /// `"config"` | `"secret"`.
+    pub kind: String,
+    pub key: String,
+    /// A config value as text, cut at `RUN_VALUE_TEXT_MAX` characters
+    /// (the cut ends with `…`). Always None for a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// The version of the dashboard value it came from. None for a
+    /// default, a `.env` file or the shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// `"station"` | `"procedure"` | `"organization"` | `"default"` |
+    /// `"shell"` | `"dotenv"` | `"process"`.
+    pub source: String,
+}
+
+/// The longest config value text sent on `RunStarted.values`. The event is
+/// pinned and replayed to every viewer: a certificate or a JSON blob stored
+/// as config must not ride on it whole.
+pub const RUN_VALUE_TEXT_MAX: usize = 256;
+
 /// Unit metadata captured before a run starts. Optional inside
 /// `RunStarted.unit` because runs that prompt for identification at
 /// runtime resolve the unit via the identify-unit `UiRequest`
@@ -3638,6 +3670,7 @@ mod tests {
             slot_names: Default::default(),
             slot_units: Default::default(),
             plugs: vec![],
+            values: vec![],
             timestamp: None,
             run_id: None,
             deployment_id: None,
@@ -3669,6 +3702,7 @@ mod tests {
             slot_names: Default::default(),
             slot_units: Default::default(),
             plugs: vec![],
+            values: vec![],
             timestamp: None,
             run_id: None,
             deployment_id: None,
