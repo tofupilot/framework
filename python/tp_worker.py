@@ -2775,18 +2775,6 @@ PLUG_CONNECT_ATTEMPTS = 3
 PLUG_CONNECT_RETRY_BASE_S = 0.05
 
 
-# What a phase can pass when it calls a plug method. The call crosses a
-# process boundary as `CallMethod{args_json}`, a JSON LIST (see
-# `Plug.call`); this proxy sends no `kwargs_json`, although the plug
-# service would accept one (the Studio debugger sends it). So this is
-# the phase call's convention, not a wire limit, and `Plug.__getattr__`
-# refuses keywords rather than silently dropping them. The introspection
-# that Studio shows next to each method (`_describe_plug_methods`) reads
-# the SAME flag, so a signature is reported the way a phase may actually
-# call it. Change the convention, flip this, and both follow.
-PLUG_CALL_ACCEPTS_KEYWORDS = False
-
-
 class PlugError(Exception):
     """A plug method raised, with an exception class this process cannot
     rebuild (one only the plug's own process imported)."""
@@ -2874,10 +2862,6 @@ class Plug:
             raise AttributeError(method_name)
 
         def method_wrapper(*args, **kwargs):
-            if kwargs and not PLUG_CALL_ACCEPTS_KEYWORDS:
-                raise TypeError(
-                    f"{method_name}() does not support keyword arguments. Use positional arguments only."
-                )
             return self.call(method_name, list(args), kwargs or None)
 
         return method_wrapper
@@ -2916,10 +2900,11 @@ class Plug:
         raise last_error
 
     def call(self, method: str, args: list = None, kwargs: dict = None) -> Any:
-        """Call a method on the plug service via NDJSON TCP. `kwargs` only
-        ever arrives when PLUG_CALL_ACCEPTS_KEYWORDS is on: the service
-        accepts `kwargs_json` (the Studio debugger sends it), so flipping
-        the flag forwards keywords instead of silently dropping them."""
+        """Call a method on the plug service via NDJSON TCP. Positional
+        arguments travel as `args_json` (a JSON list), keyword arguments as
+        `kwargs_json` (a JSON object); both must be JSON-serializable, as
+        they cross a process boundary. The service binds them against the
+        method's signature before calling it."""
         if args is None:
             args = []
 
@@ -4148,22 +4133,13 @@ _PARAM_KIND_NAMES = {
 }
 
 
-def _describe_plug_param(param: inspect.Parameter, positional_call: bool = False) -> dict:
-    """`positional_call`: the parameter belongs to a method a phase reaches
-    through `Plug`, so the kind reported is the one that call accepts,
-    not the one the `def` line declares. A `positional_or_keyword`
-    parameter is `positional_only` from the phase's side, and a
-    `keyword_only` one cannot be passed at all (reported as is; the
-    caller has no way to reach it). `__init__` is the exception: the
-    runner constructs the class in-process with the YAML config as
-    keyword arguments, so its declared kinds stand."""
+def _describe_plug_param(param: inspect.Parameter) -> dict:
+    """One parameter as its `def` line declares it: a phase's call through
+    `Plug` and a direct `tofupilot plug call` accept the same kinds."""
     is_var = param.kind in (
         inspect.Parameter.VAR_POSITIONAL,
         inspect.Parameter.VAR_KEYWORD,
     )
-    kind = _PARAM_KIND_NAMES[param.kind]
-    if positional_call and param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD:
-        kind = "positional_only"
     has_default = param.default is not inspect.Parameter.empty
     default_json = None
     if has_default:
@@ -4179,10 +4155,7 @@ def _describe_plug_param(param: inspect.Parameter, positional_call: bool = False
         annotation = ann.__name__ if isinstance(ann, type) else str(ann)
     return {
         "name": param.name,
-        "kind": kind,
-        # As the `def` line declares it: what a direct call (`tofupilot plug
-        # call --kwargs`) accepts.
-        "declared_kind": _PARAM_KIND_NAMES[param.kind],
+        "kind": _PARAM_KIND_NAMES[param.kind],
         "required": not has_default and not is_var,
         "default_json": default_json,
         "annotation": annotation,
@@ -4240,12 +4213,7 @@ def _describe_plug_methods(cls) -> list:
                     "file": function.__code__.co_filename,
                     "depth": depth,
                     "params": [
-                        _describe_plug_param(
-                            param,
-                            positional_call=(
-                                name != "__init__" and not PLUG_CALL_ACCEPTS_KEYWORDS
-                            ),
-                        )
+                        _describe_plug_param(param)
                         for _, param in params
                     ],
                 }

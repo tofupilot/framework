@@ -68,15 +68,11 @@ pub struct PlugMethodInfo {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlugParamInfo {
     pub name: String,
-    /// As the CALL accepts it, not as the `def` declares it (tp_worker.py,
-    /// `PLUG_CALL_ACCEPTS_KEYWORDS`):
+    /// As the `def` declares it, which is what a phase's call and
+    /// `tofupilot plug call` both accept:
     /// `positional_or_keyword` | `keyword_only` | `positional_only` |
     /// `var_positional` | `var_keyword`.
     pub kind: String,
-    /// As the `def` declares it: what a direct call accepts (`tofupilot
-    /// plug call --kwargs`). Absent from a worker older than the field.
-    #[serde(default)]
-    pub declared_kind: Option<String>,
     /// No default and not var_* — a value must be supplied.
     pub required: bool,
     /// The signature default as JSON, when representable.

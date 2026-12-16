@@ -853,39 +853,6 @@ fn plug_method_signature(
         .find_map(|(source, class)| super::pysource::method_signature(source, class, method))
 }
 
-/// `call` passed by position, its keywords placed in the order `params`
-/// takes them: `psu.set(1, channel=2)` gives `psu.set(1, 2)`. `None` when
-/// the keywords do not fill the parameters right after the positional
-/// ones (a skipped default, a `**opts`, a name the method does not take,
-/// a keyword-only parameter).
-fn positional_call(
-    call: &super::pysource::MethodCall,
-    signature: &super::pysource::MethodSignature,
-) -> Option<String> {
-    let params = &signature.params[..signature.positional.min(signature.params.len())];
-    let keywords: Vec<(&str, &str)> = call
-        .keywords()
-        .map(|k| {
-            k.split_once('=')
-                .map(|(name, value)| (name.trim(), value.trim()))
-                .filter(|(name, _)| !name.starts_with('*'))
-        })
-        .collect::<Option<_>>()?;
-    let positional: Vec<&str> = call.positional().collect();
-    if positional.iter().any(|a| a.starts_with('*')) {
-        return None;
-    }
-    let mut args: Vec<&str> = positional.clone();
-    for param in params.iter().skip(positional.len()).take(keywords.len()) {
-        args.push(keywords.iter().find(|(n, _)| *n == param.name)?.1);
-    }
-    if args.len() != positional.len() + keywords.len() {
-        return None;
-    }
-    let head = call.text.split_once('(')?.0;
-    Some(format!("{head}({})", args.join(", ")))
-}
-
 /// The `__init__` signature `class` gets, read where it is defined: a
 /// re-export followed, and an `__init__` inherited from a single base of
 /// the procedure (`class Fixture(Instrument)`) read from that base.
@@ -5191,64 +5158,58 @@ impl ProcedureDefinition {
                                         ));
                                     }
                                     let classes = plug_classes(plug, procedure_dir);
-                                    // The proxy refuses every keyword
-                                    // (`PLUG_CALL_ACCEPTS_KEYWORDS` in
-                                    // tp_worker.py), whatever the class.
-                                    // The proxy's own names: its `call`
-                                    // takes keywords, `deadline` is not the
-                                    // driver's.
+                                    // A keyword the method does not take
+                                    // fails at bind time in the plug
+                                    // service. The proxy's own names: its
+                                    // `call` takes keywords, `deadline` is
+                                    // not the driver's.
                                     for call in calls.iter().filter(|c| {
                                         c.keywords().next().is_some()
                                             && !PLUG_PROXY_OWN.contains(&c.method.as_str())
                                     }) {
-                                        let signature = classes
+                                        let Some(sig) = classes
                                             .as_deref()
-                                            .and_then(|c| plug_method_signature(c, &call.method));
-                                        let names: Vec<&str> = call
+                                            .and_then(|c| plug_method_signature(c, &call.method))
+                                        else {
+                                            continue;
+                                        };
+                                        if sig.kwargs {
+                                            continue;
+                                        }
+                                        let Some(name) = call
                                             .keywords()
                                             .map(|k| k.split_once('=').map_or(k, |(n, _)| n.trim()))
-                                            .collect();
-                                        let listed = names
-                                            .iter()
-                                            .map(|n| format!("`{n}`"))
-                                            .collect::<Vec<_>>()
-                                            .join(", ");
-                                        let unknown = match &signature {
-                                            Some(sig) if !sig.kwargs => names
-                                                .iter()
-                                                .filter(|n| !n.starts_with('*'))
-                                                .find(|n| !sig.params.iter().any(|p| p.name == **n))
-                                                .map(|n| {
-                                                    format!(
-                                                        "; `{}` has no parameter `{n}`{}",
-                                                        call.method,
-                                                        super::markers::did_you_mean(
-                                                            n,
-                                                            sig.params
-                                                                .iter()
-                                                                .map(|p| p.name.as_str())
-                                                        )
-                                                    )
-                                                }),
-                                            _ => None,
+                                            .filter(|n| !n.starts_with('*'))
+                                            .find(|n| {
+                                                !sig.params[sig.positional_only..]
+                                                    .iter()
+                                                    .any(|p| p.name == *n)
+                                            })
+                                        else {
+                                            continue;
                                         };
-                                        let hint = signature
-                                            .as_ref()
-                                            .and_then(|sig| positional_call(call, sig));
-                                        let fix = match (&unknown, &hint) {
-                                            (Some(unknown), _) => unknown.clone(),
-                                            (None, Some(hint)) => format!("; write `{hint}`"),
-                                            (None, None) => {
-                                                "; pass the values by position".to_string()
-                                            }
+                                        let by_keyword = &sig.params[sig.positional_only..];
+                                        let why = if sig.params[..sig.positional_only]
+                                            .iter()
+                                            .any(|p| p.name == name)
+                                        {
+                                            format!("takes `{name}` by position only")
+                                        } else {
+                                            format!(
+                                                "has no parameter `{name}`{}",
+                                                super::markers::did_you_mean(
+                                                    name,
+                                                    by_keyword.iter().map(|p| p.name.as_str())
+                                                )
+                                            )
                                         };
                                         problems.push(warn(
-                                            codes::PHASE_PLUG_CALL_KEYWORD,
+                                            codes::PHASE_PLUG_CALL_UNKNOWN_KEYWORD,
                                             format!(
-                                                "Phase `{}`: `{}` passes {listed} by keyword to plug `{}`, which takes positional arguments only: the phase would fail with a TypeError{fix}",
-                                                phase.key, call.text, plug.key
+                                                "Phase `{}`: `{}` passes `{name}` by keyword to plug `{}`, but `{}` {why}: the phase would fail with a TypeError",
+                                                phase.key, call.text, plug.key, call.method,
                                             ),
-                                            hint,
+                                            None,
                                         ));
                                     }
                                     let Some(classes) = classes else {

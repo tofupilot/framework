@@ -1338,14 +1338,6 @@ impl MethodCall {
             .map(String::as_str)
             .filter(|a| is_keyword(a))
     }
-
-    /// The arguments passed by position, `*values` included.
-    pub fn positional(&self) -> impl Iterator<Item = &str> {
-        self.args
-            .iter()
-            .map(String::as_str)
-            .filter(|a| !is_keyword(a))
-    }
 }
 
 fn is_keyword(arg: &str) -> bool {
@@ -1574,9 +1566,9 @@ pub struct MethodSignature {
     pub params: Vec<InitParam>,
     /// Takes `**kwargs`: no keyword is unknown.
     pub kwargs: bool,
-    /// How many of `params` can be passed by position (those before a
-    /// bare `*` or a `*args`).
-    pub positional: usize,
+    /// How many of `params` are positional-only (those before a `/`):
+    /// they cannot be passed by keyword.
+    pub positional_only: usize,
 }
 
 /// The signature of a method of a module-level class. `None` when the
@@ -1589,16 +1581,16 @@ pub fn method_signature(content: &str, class_name: &str, method: &str) -> Option
         r"^\s+(?:async\s+)?def\s+{}\s*\(",
         regex::escape(method)
     ))?;
-    let (mut params, kwargs, mut positional) =
+    let (mut params, kwargs, mut positional_only) =
         parse_signature_full(&lines, member_def_index(&lines, class_idx, &def_re)?);
     if params.first().is_some_and(|p| p.name == "cls") {
         params.remove(0);
-        positional = positional.saturating_sub(1);
+        positional_only = positional_only.saturating_sub(1);
     }
     Some(MethodSignature {
         params,
         kwargs,
-        positional,
+        positional_only,
     })
 }
 
@@ -1715,8 +1707,8 @@ fn parse_signature_at(lines: &[&str], def_idx: usize) -> (Vec<InitParam>, bool) 
     (params, kwargs)
 }
 
-/// [`parse_signature_at`], and how many of the parameters can be passed
-/// by position: those before a bare `*` or a `*args`.
+/// [`parse_signature_at`], and how many of the parameters are
+/// positional-only: those before a `/`.
 fn parse_signature_full(lines: &[&str], def_idx: usize) -> (Vec<InitParam>, bool, usize) {
     let mut sig = String::new();
     let mut depth = 0i32;
@@ -1763,11 +1755,14 @@ fn parse_signature_full(lines: &[&str], def_idx: usize) -> (Vec<InitParam>, bool
 
     let mut params = Vec::new();
     let mut kwargs = false;
-    let mut positional: Option<usize> = None;
+    let mut positional_only = 0;
     for raw in split_top_level(&sig) {
-        // `self` and the positional-only marker carry no keyword of
-        // their own.
-        if raw == "self" || raw == "/" {
+        if raw == "self" {
+            continue;
+        }
+        // What comes before `/` cannot be passed by keyword.
+        if raw == "/" {
+            positional_only = params.len();
             continue;
         }
         if raw.starts_with("**") {
@@ -1775,17 +1770,15 @@ fn parse_signature_full(lines: &[&str], def_idx: usize) -> (Vec<InitParam>, bool
             continue;
         }
         // A bare `*`, or `*args` which collects positionals: a keyword can
-        // never reach it, and what follows is keyword-only.
+        // never reach it.
         if raw.starts_with('*') {
-            positional.get_or_insert(params.len());
             continue;
         }
         if let Some(p) = parse_param(&raw) {
             params.push(p);
         }
     }
-    let positional = positional.unwrap_or(params.len());
-    (params, kwargs, positional)
+    (params, kwargs, positional_only)
 }
 
 /// Split a parameter list on top-level commas only: a default like
@@ -2099,7 +2092,6 @@ mod tests {
             set.keywords().collect::<Vec<_>>(),
             vec!["channel=f\"ch{v}\""]
         );
-        assert_eq!(set.positional().collect::<Vec<_>>(), vec!["3.3"]);
         assert!(!set.awaited);
         // A call written in a string is not a call.
         assert_eq!(calls[2].method, "cfg");
@@ -2184,12 +2176,16 @@ mod tests {
     }
 
     #[test]
-    fn method_signature_knows_keyword_only_parameters() {
-        let src = "class Psu:\n    def kwo(self, *, channel):\n        pass\n\n    def star(self, *values, channel=1):\n        pass\n\n    def both(self, a, /, b, *, c):\n        pass\n";
-        assert_eq!(method_signature(src, "Psu", "kwo").unwrap().positional, 0);
+    fn method_signature_counts_positional_only_parameters() {
+        let src = "class Psu:\n    def kwo(self, *, channel):\n        pass\n\n    def star(self, *values, channel=1):\n        pass\n\n    def both(self, a, /, b, *, c):\n        pass\n\n    @classmethod\n    def make(cls, port, /):\n        pass\n";
+        let kwo = method_signature(src, "Psu", "kwo").unwrap();
+        assert_eq!((kwo.params.len(), kwo.positional_only), (1, 0));
         let star = method_signature(src, "Psu", "star").unwrap();
-        assert_eq!((star.params.len(), star.positional), (1, 0));
-        assert_eq!(method_signature(src, "Psu", "both").unwrap().positional, 2);
+        assert_eq!((star.params.len(), star.positional_only), (1, 0));
+        let both = method_signature(src, "Psu", "both").unwrap();
+        assert_eq!((both.params.len(), both.positional_only), (3, 1));
+        let make = method_signature(src, "Psu", "make").unwrap();
+        assert_eq!((make.params.len(), make.positional_only), (1, 1));
     }
 
     #[test]

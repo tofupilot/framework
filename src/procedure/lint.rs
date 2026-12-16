@@ -127,7 +127,7 @@ impl Diagnostic {
                 (!p.at_sequence_call()
                     && ![
                         codes::PHASE_MISSING_PARAM,
-                        codes::PHASE_PLUG_CALL_KEYWORD,
+                        codes::PHASE_PLUG_CALL_UNKNOWN_KEYWORD,
                         codes::PHASE_PLUG_CALL_AWAITED,
                         codes::PHASE_PLUG_PROPERTY_CALLED,
                     ]
@@ -356,8 +356,8 @@ mod tests {
         // The did-you-mean names a Python parameter, not a value for the
         // phase's `python:`: no hint.
         assert_eq!(
-            hints("phase_plug_call_keyword"),
-            vec![None, Some("psu.set(1, 2)".to_string())],
+            hints("phase_plug_call_unknown_keyword"),
+            vec![None],
             "{:#?}",
             lint.diagnostics
         );

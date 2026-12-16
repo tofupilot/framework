@@ -2095,16 +2095,10 @@ pub struct StudioPlugMethod {
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 pub struct StudioPlugParam {
     pub name: String,
-    /// Parameter kind AS THE CALL ACCEPTS IT, not as the `def` line
-    /// declares it: `positional_or_keyword`, `keyword_only`,
-    /// `positional_only`, `var_positional`, `var_keyword`. A phase calls
-    /// a plug method through a proxy that passes a positional list (the
-    /// phase call's convention, not a wire limit), so its
-    /// `positional_or_keyword` parameters are reported `positional_only`
-    /// and a `keyword_only` one cannot be passed at all (tp_worker.py,
-    /// `PLUG_CALL_ACCEPTS_KEYWORDS`);
-    /// `__init__` keeps its declared kinds, the runner constructs the
-    /// class with the YAML config as keyword arguments.
+    /// Parameter kind as the `def` line declares it:
+    /// `positional_or_keyword`, `keyword_only`, `positional_only`,
+    /// `var_positional`, `var_keyword`. A phase's call through the plug
+    /// proxy accepts the same kinds.
     pub kind: String,
     /// True when the signature has no default — the UI must collect a
     /// value (or find one in the YAML config) before calling.
